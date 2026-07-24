@@ -18,9 +18,10 @@ jobs:
       - name: Stage
         run: |
           New-Item -ItemType Directory -Force out/stage/scripts
-          Copy-Item out/build/Release/*.exe out/stage/
+          Copy-Item "out/build/Release/捷截桀.exe" out/stage/
           Copy-Item scripts/windows-ocr.ps1 out/stage/scripts/
           Copy-Item README.md out/stage/
+          Copy-Item LICENSE out/stage/
       - uses: actions/upload-artifact@v7
         with:
           name: 捷截桀-x64

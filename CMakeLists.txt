@@ -1,0 +1,92 @@
+cmake_minimum_required(VERSION 3.24)
+project(JieJieJie VERSION 0.3.0 LANGUAGES CXX RC)
+
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+if(NOT WIN32)
+  message(FATAL_ERROR "JieJieJie is a native Windows 10/11 application")
+endif()
+
+add_executable(JieJieJie WIN32
+  src/common.cpp
+  src/main.cpp
+  src/app.cpp
+  src/config.cpp
+  src/image.cpp
+  src/glass_ui.cpp
+  src/overlay.cpp
+  src/scroll_capture.cpp
+  src/pin_window.cpp
+  src/ai.cpp
+  src/translation_overlay.cpp
+  src/local_api.cpp
+  src/settings_window.cpp
+  src/JieJieJie.rc
+)
+
+target_compile_features(JieJieJie PRIVATE cxx_std_20)
+target_include_directories(JieJieJie PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_compile_definitions(JieJieJie PRIVATE
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+  WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000
+  JIEJIEJIE_VERSION="${PROJECT_VERSION}"
+)
+target_compile_options(JieJieJie PRIVATE
+  $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+)
+target_link_libraries(JieJieJie PRIVATE
+  gdiplus winhttp crypt32 shlwapi shell32 ole32 oleaut32
+  uiautomationcore comctl32 comdlg32 dwmapi uxtheme ws2_32 windowscodecs
+)
+
+set_target_properties(JieJieJie PROPERTIES
+  OUTPUT_NAME "捷截桀"
+  VS_DPI_AWARE "PerMonitor"
+)
+
+add_custom_command(TARGET JieJieJie POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${CMAKE_SOURCE_DIR}/scripts" "$<TARGET_FILE_DIR:JieJieJie>/scripts"
+)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(scroll_stitch_test
+    tests/scroll_stitch_test.cpp
+    src/common.cpp src/config.cpp src/image.cpp src/scroll_capture.cpp
+  )
+  target_compile_features(scroll_stitch_test PRIVATE cxx_std_20)
+  target_compile_options(scroll_stitch_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+  )
+  target_compile_definitions(scroll_stitch_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000
+    JIEJIEJIE_VERSION="${PROJECT_VERSION}"
+  )
+  target_include_directories(scroll_stitch_test PRIVATE src)
+  target_link_libraries(scroll_stitch_test PRIVATE
+    gdiplus crypt32 shlwapi shell32 ole32 oleaut32 uiautomationcore windowscodecs
+  )
+  add_test(NAME scroll_stitch COMMAND scroll_stitch_test)
+
+  add_executable(translation_overlay_test
+    tests/translation_overlay_test.cpp
+    src/translation_overlay.cpp
+  )
+  target_compile_features(translation_overlay_test PRIVATE cxx_std_20)
+  target_compile_options(translation_overlay_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+  )
+  target_compile_definitions(translation_overlay_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000
+    JIEJIEJIE_VERSION="${PROJECT_VERSION}"
+  )
+  target_include_directories(translation_overlay_test PRIVATE src)
+  target_link_libraries(translation_overlay_test PRIVATE gdiplus)
+  add_test(NAME translation_overlay COMMAND translation_overlay_test)
+endif()
+
+install(TARGETS JieJieJie RUNTIME DESTINATION .)
+install(FILES scripts/windows-ocr.ps1 DESTINATION scripts)

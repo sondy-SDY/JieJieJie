@@ -28,7 +28,9 @@ int ReadInt(const wchar_t* section, const wchar_t* key, int fallback,
 bool WriteIni(const wchar_t* section, const wchar_t* key,
               std::wstring_view value, const fs::path& path) {
   std::wstring copy(value);
-  return WritePrivateProfileStringW(section, key, copy.c_str(), path.c_str()) != FALSE;
+  BOOL ok = WritePrivateProfileStringW(section, key, copy.c_str(), path.c_str());
+  WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+  return ok != FALSE;
 }
 
 std::wstring RandomToken() {
@@ -79,11 +81,19 @@ fs::path Config::IniPath() { return DataDirectory() / L"settings.ini"; }
 Config Config::Load() {
   Config config;
   auto path = IniPath();
+  config.theme = ResolveThemeId(ReadIni(L"general", L"theme", L"aurora_purple", path));
+  SetCurrentTheme(config.theme);
   config.launchAtLogin = ReadBool(L"general", L"launch_at_login", true, path);
   config.saveByDefault = ReadBool(L"capture", L"save_by_default", true, path);
   config.playSound = ReadBool(L"capture", L"play_sound", false, path);
   config.showCursor = ReadBool(L"capture", L"show_cursor", false, path);
-  config.scrollPages = std::clamp(ReadInt(L"scroll", L"max_pages", 12, path), 2, 100);
+  config.captureDirectory = ReadIni(L"capture", L"directory", L"", path);
+  const int scrollEngineVersion = ReadInt(L"scroll", L"engine_version", 0, path);
+  int scrollPages = ReadInt(L"scroll", L"max_pages", 50, path);
+  // Version 1 wrote 12 as the default, which was too short for long pages.
+  // Upgrade that untouched default once while preserving other user choices.
+  if (scrollEngineVersion < 2 && scrollPages == 12) scrollPages = 50;
+  config.scrollPages = std::clamp(scrollPages, 2, 500);
   config.scrollDelayMs = std::clamp(ReadInt(L"scroll", L"delay_ms", 220, path), 80, 2000);
   config.scrollWheelClicks = std::clamp(ReadInt(L"scroll", L"wheel_clicks", 6, path), 1, 20);
   config.localApiEnabled = ReadBool(L"api", L"enabled", true, path);
@@ -99,6 +109,12 @@ Config Config::Load() {
   // in-place. Keep reading the legacy flag, then migrate it to the layout-aware path.
   config.preferLocalOcr = true;
   config.ocrLanguage = ReadIni(L"ai", L"ocr_language", L"", path);
+  config.hotkeyRegion = ReadIni(L"hotkeys", L"region", L"PrtSc", path);
+  config.hotkeyCopy = ReadIni(L"hotkeys", L"copy_only", L"Shift+PrtSc", path);
+  config.hotkeyScroll = ReadIni(L"hotkeys", L"scroll", L"Ctrl+PrtSc", path);
+  config.hotkeyWindow = ReadIni(L"hotkeys", L"window", L"Alt+PrtSc", path);
+  config.hotkeyPin = ReadIni(L"hotkeys", L"pin", L"Ctrl+Shift+PrtSc", path);
+  config.pinGroups = ReadIni(L"pins", L"groups", L"", path);
   config.Save();
   return config;
 }
@@ -112,11 +128,14 @@ bool Config::Save() const {
   auto wi = [&](const wchar_t* s, const wchar_t* k, int v) {
     ok &= WriteIni(s, k, std::to_wstring(v), path);
   };
+  ok &= WriteIni(L"general", L"theme", theme.empty() ? L"aurora_purple" : theme, path);
   wb(L"general", L"launch_at_login", launchAtLogin);
   wb(L"capture", L"save_by_default", saveByDefault);
   wb(L"capture", L"play_sound", playSound);
   wb(L"capture", L"show_cursor", showCursor);
+  ok &= WriteIni(L"capture", L"directory", captureDirectory, path);
   wi(L"scroll", L"max_pages", scrollPages);
+  wi(L"scroll", L"engine_version", 2);
   wi(L"scroll", L"delay_ms", scrollDelayMs);
   wi(L"scroll", L"wheel_clicks", scrollWheelClicks);
   wb(L"api", L"enabled", localApiEnabled);
@@ -128,6 +147,12 @@ bool Config::Save() const {
   ok &= WriteIni(L"ai", L"source_language", sourceLanguage, path);
   wb(L"ai", L"prefer_local_ocr", preferLocalOcr);
   ok &= WriteIni(L"ai", L"ocr_language", ocrLanguage, path);
+  ok &= WriteIni(L"hotkeys", L"region", hotkeyRegion, path);
+  ok &= WriteIni(L"hotkeys", L"copy_only", hotkeyCopy, path);
+  ok &= WriteIni(L"hotkeys", L"scroll", hotkeyScroll, path);
+  ok &= WriteIni(L"hotkeys", L"window", hotkeyWindow, path);
+  ok &= WriteIni(L"hotkeys", L"pin", hotkeyPin, path);
+  ok &= WriteIni(L"pins", L"groups", pinGroups, path);
   return ok;
 }
 

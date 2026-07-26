@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-2022
@@ -26,3 +29,34 @@ jobs:
         with:
           name: 捷截桀-x64
           path: out/stage
+      - name: Package tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $Archive = "JieJieJie-${{ github.ref_name }}-x64.zip"
+          Compress-Archive -Path out/stage/* -DestinationPath "out/$Archive" -CompressionLevel Optimal
+          $Hash = (Get-FileHash "out/$Archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Hash  $Archive" | Set-Content "out/$Archive.sha256" -Encoding ascii
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $Notes = @"
+          ## 主要更新
+
+          - 自定义贴图分组：新建、重命名、删除、隐藏、整理与批量关闭
+          - 贴图内直接使用画笔、矩形、箭头、马赛克、撤销和旋转
+          - 五组全局快捷键与截图保存目录均可自定义
+          - 滚动截图增强稀疏页面、固定页脚、横向抖动和失败重试处理，默认上限提高到 50 帧
+          - 全新设置界面与 11 套统一主题
+          - AI 翻译兼容 Responses API 和 OpenAI-compatible Chat Completions
+          "@
+          gh release create "${{ github.ref_name }}" `
+            "out/JieJieJie-${{ github.ref_name }}-x64.zip" `
+            "out/JieJieJie-${{ github.ref_name }}-x64.zip.sha256" `
+            --verify-tag `
+            --title "捷截桀 ${{ github.ref_name }}" `
+            --notes $Notes `
+            --generate-notes

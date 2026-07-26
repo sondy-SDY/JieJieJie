@@ -1,12 +1,14 @@
 #include "scroll_capture.h"
+#include <array>
 #include <cmath>
 
 namespace feather {
 namespace {
 
-double RegionError(const Image& a, int ay, const Image& b, int by, int rows) {
+double RegionErrorShifted(const Image& a, int ay, const Image& b, int by,
+                          int rows, int horizontalShift) {
   if (a.width != b.width || rows <= 0) return 255.0;
-  const int xMargin = std::min(a.width / 10, 40);
+  const int xMargin = std::min(a.width / 10, 40) + std::abs(horizontalShift);
   const int xStep = std::max(2, (a.width - xMargin * 2) / 72);
   const int yStep = std::max(1, rows / 72);
   uint64_t difference = 0, samples = 0;
@@ -14,14 +16,26 @@ double RegionError(const Image& a, int ay, const Image& b, int by, int rows) {
     const uint8_t* ar = a.row(ay + y);
     const uint8_t* br = b.row(by + y);
     for (int x = xMargin; x < a.width - xMargin; x += xStep) {
-      const int offset = x * 4;
-      difference += std::abs(int(ar[offset]) - int(br[offset]));
-      difference += std::abs(int(ar[offset + 1]) - int(br[offset + 1]));
-      difference += std::abs(int(ar[offset + 2]) - int(br[offset + 2]));
+      const int aOffset = x * 4;
+      const int bOffset = (x + horizontalShift) * 4;
+      difference += std::abs(int(ar[aOffset]) - int(br[bOffset]));
+      difference += std::abs(int(ar[aOffset + 1]) - int(br[bOffset + 1]));
+      difference += std::abs(int(ar[aOffset + 2]) - int(br[bOffset + 2]));
       samples += 3;
     }
   }
   return samples ? static_cast<double>(difference) / samples : 255.0;
+}
+
+double RegionError(const Image& a, int ay, const Image& b, int by, int rows) {
+  double best = 255.0;
+  // Browser scrollbars, fractional DPI and compositor rounding can move the
+  // content by one or two physical pixels between frames.  ShareX-style
+  // scrolling needs to tolerate that without blurring the output itself.
+  for (int shift = -2; shift <= 2; ++shift) {
+    best = std::min(best, RegionErrorShifted(a, ay, b, by, rows, shift));
+  }
+  return best;
 }
 
 double WholeFrameError(const Image& a, const Image& b) {
@@ -33,17 +47,75 @@ double RowError(const Image& a, int ay, const Image& b, int by) {
   if (a.width != b.width || ay < 0 || by < 0 || ay >= a.height || by >= b.height) return 255.0;
   const int margin = std::min(std::max(8, a.width / 20), a.width / 3);
   const int step = std::max(1, (a.width - margin * 2) / 180);
-  uint64_t difference = 0, samples = 0;
-  const uint8_t* ar = a.row(ay);
-  const uint8_t* br = b.row(by);
-  for (int x = margin; x < a.width - margin; x += step) {
-    const int offset = x * 4;
-    difference += std::abs(int(ar[offset]) - int(br[offset]));
-    difference += std::abs(int(ar[offset + 1]) - int(br[offset + 1]));
-    difference += std::abs(int(ar[offset + 2]) - int(br[offset + 2]));
-    samples += 3;
+  double best = 255.0;
+  for (int shift = -2; shift <= 2; ++shift) {
+    uint64_t difference = 0, samples = 0;
+    const uint8_t* ar = a.row(ay);
+    const uint8_t* br = b.row(by);
+    for (int x = margin + 2; x < a.width - margin - 2; x += step) {
+      const int aOffset = x * 4;
+      const int bOffset = (x + shift) * 4;
+      difference += std::abs(int(ar[aOffset]) - int(br[bOffset]));
+      difference += std::abs(int(ar[aOffset + 1]) - int(br[bOffset + 1]));
+      difference += std::abs(int(ar[aOffset + 2]) - int(br[bOffset + 2]));
+      samples += 3;
+    }
+    if (samples) best = std::min(best, static_cast<double>(difference) / samples);
   }
-  return samples ? static_cast<double>(difference) / samples : 255.0;
+  return best;
+}
+
+int DetectBottomChrome(const Image& result, const Image& next) {
+  const int limit = std::clamp(next.height / 3, 8, 180);
+  int stableRows = 0;
+  int misses = 0;
+  for (int offset = 1; offset <= limit && offset <= result.height; ++offset) {
+    if (RowError(result, result.height - offset, next, next.height - offset) <= 5.0) {
+      stableRows = offset;
+      misses = 0;
+    } else if (++misses >= 2) {
+      break;
+    }
+  }
+  if (stableRows >= 4) return stableRows;
+  return std::clamp(std::max(8, next.height / 10), 8,
+                    std::max(8, next.height / 3));
+}
+
+bool SendWheelStep(HWND target, int clicks) {
+  INPUT input{};
+  input.type = INPUT_MOUSE;
+  input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+  input.mi.mouseData = static_cast<DWORD>(-WHEEL_DELTA * clicks);
+  if (SendInput(1, &input, sizeof(input)) == 1) return true;
+  if (!target) return false;
+  SendMessageW(target, WM_VSCROLL, SB_PAGEDOWN, 0);
+  return true;
+}
+
+void ReverseWheelStep(int clicks) {
+  INPUT input{};
+  input.type = INPUT_MOUSE;
+  input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+  input.mi.mouseData = static_cast<DWORD>(WHEEL_DELTA * clicks);
+  SendInput(1, &input, sizeof(input));
+}
+
+Image CaptureSettled(const RECT& rect, int delayMs,
+                     const std::function<bool()>& shouldCancel) {
+  Sleep(static_cast<DWORD>(delayMs));
+  Image current = CaptureScreenRect(rect);
+  if (current.empty()) return {};
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (shouldCancel && shouldCancel()) break;
+    Sleep(static_cast<DWORD>(std::clamp(delayMs / 4, 35, 120)));
+    Image next = CaptureScreenRect(rect);
+    if (next.empty()) break;
+    const bool settled = AreScrollFramesEquivalent(current, next);
+    current = std::move(next);
+    if (settled) break;
+  }
+  return current;
 }
 
 bool IsDesktopSizedNoise(const RECT& r) {
@@ -73,7 +145,7 @@ BOOL CALLBACK FindUnderlyingWindow(HWND window, LPARAM raw) {
 OverlapMatch FindVerticalOverlap(const Image& previous, const Image& next) {
   OverlapMatch best;
   if (previous.empty() || next.empty() || previous.width != next.width) return best;
-  if (WholeFrameError(previous, next) < 1.2) {
+  if (AreScrollFramesEquivalent(previous, next)) {
     return {previous.height, 0.0, true};
   }
   const int maxRows = std::min(previous.height, next.height) - 12;
@@ -127,25 +199,29 @@ Image StitchVertical(const std::vector<Image>& frames, const std::vector<int>& o
 ScrollAppendMatch FindScrollAppend(const Image& result, const Image& next) {
   ScrollAppendMatch best;
   if (result.empty() || next.empty() || result.width != next.width) return best;
-  if (result.height == next.height && WholeFrameError(result, next) < 1.2) {
+  if (result.height == next.height && AreScrollFramesEquivalent(result, next)) {
     return {0, next.height, next.height, 0.0, true};
   }
 
   // Match a stable row near the bottom of the accumulated image against every
   // candidate row in the new frame. Trimming the bottom band avoids sticky
   // status bars and animated browser chrome without assuming a specific app.
-  const int ignoreBottom = std::clamp(std::max(8, next.height / 10), 8,
-                                      std::max(8, next.height / 3));
+  const int ignoreBottom = DetectBottomChrome(result, next);
   const int resultAnchor = result.height - ignoreBottom - 1;
   const int scanBottom = next.height - ignoreBottom - 1;
   const int matchLimit = std::max(12, next.height / 2);
   for (int nextY = scanBottom; nextY >= 0; --nextY) {
     int count = 0;
     double error = 0.0;
+    int toleratedMisses = 0;
     while (count < matchLimit && resultAnchor - count >= 0 && nextY - count >= 0) {
       const double rowError = RowError(result, resultAnchor - count, next, nextY - count);
-      if (rowError > 3.5) break;
-      error += rowError;
+      if (rowError > 6.0) {
+        if (++toleratedMisses > std::max(1, count / 18)) break;
+        error += 12.0;
+      } else {
+        error += rowError;
+      }
       ++count;
     }
     if (count > best.matchedRows) {
@@ -179,6 +255,26 @@ Image AppendScrollFrame(const Image& result, const Image& next,
   std::memcpy(combined.row(keepRows), next.row(nextStart),
               static_cast<size_t>(appendRows) * next.stride());
   return combined;
+}
+
+bool AreScrollFramesEquivalent(const Image& previous, const Image& next) {
+  if (previous.empty() || next.empty() || previous.width != next.width ||
+      previous.height != next.height) return false;
+  if (WholeFrameError(previous, next) >= 1.2) return false;
+
+  // A whole-frame average alone hides real scrolling on sparse pages: large
+  // white margins dilute a few changed text rows below the average threshold.
+  // Treat changes spread through several horizontal bands as motion, while
+  // still ignoring a small animated badge, caret or clock at the true bottom.
+  constexpr int kBands = 12;
+  std::array<bool, kBands> changedBands{};
+  const int rowStep = std::max(1, previous.height / 360);
+  for (int y = 0; y < previous.height; y += rowStep) {
+    if (RowError(previous, y, next, y) > 5.0) {
+      changedBands[std::min(kBands - 1, y * kBands / previous.height)] = true;
+    }
+  }
+  return std::count(changedBands.begin(), changedBands.end(), true) < 3;
 }
 
 std::optional<RECT> FindScrollableRegionAt(POINT screenPoint) {
@@ -222,7 +318,8 @@ std::optional<RECT> FindScrollableRegionAt(POINT screenPoint) {
 }
 
 Image CaptureScrolling(const RECT& screenRect, const Config& config,
-                       const std::function<void(int, int)>& progress) {
+                       const std::function<void(int, int)>& progress,
+                       const std::function<bool()>& shouldCancel) {
   if (!IsUsefulRect(screenRect)) return {};
   const POINT originalCursor = [] { POINT p{}; GetCursorPos(&p); return p; }();
   struct CursorRestore {
@@ -234,8 +331,7 @@ Image CaptureScrolling(const RECT& screenRect, const Config& config,
   SetCursorPos(center.x, center.y);
   HWND target = WindowFromPoint(center);
   if (target) {
-    target = GetAncestor(target, GA_ROOT);
-    if (target) SetForegroundWindow(target);
+    if (HWND root = GetAncestor(target, GA_ROOT)) SetForegroundWindow(root);
   }
   Sleep(static_cast<DWORD>(std::max(180, config.scrollDelayMs)));
 
@@ -245,22 +341,36 @@ Image CaptureScrolling(const RECT& screenRect, const Config& config,
   const int maxHeight = std::max(previous.height,
       std::min(60000, 100000000 / std::max(1, previous.width)));
   int capturedFrames = 1;
+  int wheelClicks = config.scrollWheelClicks;
+  int unchangedAttempts = 0;
+  int attempts = 0;
+  const int maxAttempts = config.scrollPages + 4;
 
-  for (int page = 1; page < config.scrollPages && result.height < maxHeight; ++page) {
-    if (GetAsyncKeyState(VK_ESCAPE) & 1) break;
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = MOUSEEVENTF_WHEEL;
-    input.mi.mouseData = static_cast<DWORD>(-WHEEL_DELTA * config.scrollWheelClicks);
-    if (SendInput(1, &input, sizeof(input)) != 1) {
-      if (!target) break;
-      SendMessageW(target, WM_VSCROLL, SB_PAGEDOWN, 0);
-    }
-    Sleep(config.scrollDelayMs);
-    Image next = CaptureScreenRect(screenRect);
+  while (capturedFrames < config.scrollPages && result.height < maxHeight &&
+         attempts++ < maxAttempts) {
+    if ((shouldCancel && shouldCancel()) || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) break;
+    if (!SendWheelStep(target, wheelClicks)) break;
+    Image next = CaptureSettled(screenRect, config.scrollDelayMs, shouldCancel);
     if (next.empty()) break;
-    if (WholeFrameError(previous, next) < 1.2) break;
-    const ScrollAppendMatch match = FindScrollAppend(result, next);
+    if (AreScrollFramesEquivalent(previous, next)) {
+      // A wheel event can occasionally be ignored while focus settles. Require
+      // two unchanged attempts before treating the document as fully scrolled.
+      if (++unchangedAttempts >= 2) break;
+      continue;
+    }
+    unchangedAttempts = 0;
+    ScrollAppendMatch match = FindScrollAppend(result, next);
+    if (!match.reliable && wheelClicks > 1) {
+      // Large wheel steps can leave no overlap in compact lists.  Return to the
+      // last known position, halve the step, and retry before giving up.
+      ReverseWheelStep(wheelClicks);
+      Sleep(static_cast<DWORD>(config.scrollDelayMs));
+      wheelClicks = std::max(1, wheelClicks / 2);
+      if (!SendWheelStep(target, wheelClicks)) break;
+      next = CaptureSettled(screenRect, config.scrollDelayMs, shouldCancel);
+      if (next.empty() || AreScrollFramesEquivalent(previous, next)) break;
+      match = FindScrollAppend(result, next);
+    }
     if (!match.reliable) break;
     Image combined = AppendScrollFrame(result, next, match);
     if (combined.empty() || combined.height <= result.height + 2 || combined.height > maxHeight) break;

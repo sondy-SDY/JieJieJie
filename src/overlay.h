@@ -16,6 +16,7 @@ class CaptureOverlay final {
  public:
   static bool Start(HINSTANCE instance, CaptureRequest request,
                     std::optional<RECT> suggestedRect, OverlayCallback callback);
+  static bool CancelActive();
 
  private:
   CaptureOverlay(HINSTANCE instance, CaptureRequest request, OverlayCallback callback);
@@ -55,6 +56,7 @@ class CaptureOverlay final {
   int hotModeButton_{-1};
   bool hotCopyToggle_{false};
   ULONGLONG lastHoverScan_{};
+  static HWND activeWindow_;
 };
 
 }  // namespace feather

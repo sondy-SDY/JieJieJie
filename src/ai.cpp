@@ -281,6 +281,18 @@ std::string BuildPayload(const Image& image, const Config& config,
 
 }  // namespace
 
+std::wstring NormalizeAiEndpoint(std::wstring_view endpoint) {
+  const size_t first = endpoint.find_first_not_of(L" \t\r\n");
+  if (first == std::wstring_view::npos) return {};
+  const size_t last = endpoint.find_last_not_of(L" \t\r\n");
+  std::wstring normalized(endpoint.substr(first, last - first + 1));
+  while (normalized.size() > 8 && normalized.back() == L'/') normalized.pop_back();
+  if (normalized.size() >= 3 && normalized.compare(normalized.size() - 3, 3, L"/v1") == 0) {
+    normalized += L"/chat/completions";
+  }
+  return normalized;
+}
+
 std::vector<TranslationBlock> RunWindowsOcr(const Image& image, const Config& config,
                                             std::wstring& error) {
   const fs::path temp = Config::DataDirectory() /
@@ -365,13 +377,22 @@ TranslationResult TranslateImage(const Image& image, const Config& config) {
       result.recognizedText += block.sourceText;
     }
   }
-  const std::string payload = BuildPayload(image, config, result.blocks);
-  HttpResult response = PostJson(config.aiEndpoint, key, payload);
+  Config requestConfig = config;
+  requestConfig.aiEndpoint = NormalizeAiEndpoint(config.aiEndpoint);
+  if (requestConfig.aiEndpoint.empty()) {
+    result.error = L"AI Endpoint 不能为空";
+    return result;
+  }
+  const std::string payload = BuildPayload(image, requestConfig, result.blocks);
+  HttpResult response = PostJson(requestConfig.aiEndpoint, key, payload);
   if (!response.error.empty()) { result.error = response.error; return result; }
   if (response.status < 200 || response.status >= 300) {
     auto message = JsonValue(response.body, "message");
     result.error = L"AI 返回 HTTP " + std::to_wstring(response.status) +
                    (message ? L"：" + *message : L"");
+    if (response.status == 404) {
+      result.error += L"。请检查 Endpoint；OpenAI 兼容服务通常使用 /v1/chat/completions";
+    }
     return result;
   }
   const std::wstring responseText = ExtractResponseText(response.body);

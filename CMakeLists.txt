@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(JieJieJie VERSION 0.3.0 LANGUAGES CXX RC)
+project(JieJieJie VERSION 0.4.0 LANGUAGES CXX RC)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -12,7 +12,10 @@ add_executable(JieJieJie WIN32
   src/main.cpp
   src/app.cpp
   src/config.cpp
+  src/hotkey.cpp
+  src/theme.cpp
   src/image.cpp
+  src/image_edit.cpp
   src/glass_ui.cpp
   src/overlay.cpp
   src/scroll_capture.cpp
@@ -53,7 +56,7 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(scroll_stitch_test
     tests/scroll_stitch_test.cpp
-    src/common.cpp src/config.cpp src/image.cpp src/scroll_capture.cpp
+    src/common.cpp src/config.cpp src/theme.cpp src/image.cpp src/scroll_capture.cpp
   )
   target_compile_features(scroll_stitch_test PRIVATE cxx_std_20)
   target_compile_options(scroll_stitch_test PRIVATE
@@ -86,6 +89,62 @@ if(BUILD_TESTING)
   target_include_directories(translation_overlay_test PRIVATE src)
   target_link_libraries(translation_overlay_test PRIVATE gdiplus)
   add_test(NAME translation_overlay COMMAND translation_overlay_test)
+
+  add_executable(ai_endpoint_test
+    tests/ai_endpoint_test.cpp
+    src/common.cpp src/config.cpp src/theme.cpp src/image.cpp src/ai.cpp
+  )
+  target_compile_features(ai_endpoint_test PRIVATE cxx_std_20)
+  target_compile_options(ai_endpoint_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+  )
+  target_compile_definitions(ai_endpoint_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000
+    JIEJIEJIE_VERSION="${PROJECT_VERSION}"
+  )
+  target_include_directories(ai_endpoint_test PRIVATE src)
+  target_link_libraries(ai_endpoint_test PRIVATE
+    gdiplus winhttp crypt32 shlwapi shell32 ole32 oleaut32 windowscodecs
+  )
+  add_test(NAME ai_endpoint COMMAND ai_endpoint_test)
+
+  add_executable(theme_test tests/theme_test.cpp src/theme.cpp)
+  target_compile_features(theme_test PRIVATE cxx_std_20)
+  target_compile_options(theme_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+  )
+  target_compile_definitions(theme_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000
+  )
+  target_include_directories(theme_test PRIVATE src)
+  target_link_libraries(theme_test PRIVATE gdiplus)
+  add_test(NAME theme COMMAND theme_test)
+
+  add_executable(hotkey_test tests/hotkey_test.cpp src/hotkey.cpp)
+  target_compile_features(hotkey_test PRIVATE cxx_std_20)
+  target_compile_options(hotkey_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+  )
+  target_compile_definitions(hotkey_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000
+  )
+  target_include_directories(hotkey_test PRIVATE src)
+  add_test(NAME hotkey COMMAND hotkey_test)
+
+  add_executable(image_edit_test tests/image_edit_test.cpp src/image_edit.cpp)
+  target_compile_features(image_edit_test PRIVATE cxx_std_20)
+  target_compile_options(image_edit_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+  )
+  target_compile_definitions(image_edit_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000
+  )
+  target_include_directories(image_edit_test PRIVATE src)
+  add_test(NAME image_edit COMMAND image_edit_test)
 endif()
 
 install(TARGETS JieJieJie RUNTIME DESTINATION .)

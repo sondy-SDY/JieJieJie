@@ -47,6 +47,9 @@ constexpr UINT kShowSettingsMessage = WM_APP + 3;
 constexpr UINT kApiCaptureMessage = WM_APP + 4;
 constexpr UINT kAiFinishedMessage = WM_APP + 5;
 constexpr UINT kTrayCommandMessage = WM_APP + 6;
+constexpr UINT kCancelCaptureMessage = WM_APP + 7;
+constexpr UINT kScrollProgressMessage = WM_APP + 8;
+constexpr UINT kScrollFinishedMessage = WM_APP + 9;
 
 enum class CaptureMode : uint8_t { Region, Scroll, Translate, Pin, Fullscreen, Window };
 enum class FinishAction : uint8_t { Commit, CopyOnly, SaveAs, Pin, Scroll, Translate, Cancel };
@@ -54,6 +57,7 @@ enum class FinishAction : uint8_t { Commit, CopyOnly, SaveAs, Pin, Scroll, Trans
 struct CaptureRequest {
   CaptureMode mode{CaptureMode::Region};
   bool temporary{false};
+  HWND activationSource{};
 };
 
 inline RECT NormalizeRect(POINT a, POINT b) {

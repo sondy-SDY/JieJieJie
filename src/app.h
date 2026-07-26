@@ -1,5 +1,6 @@
 #pragma once
 #include "ai.h"
+#include "hotkey.h"
 #include "local_api.h"
 #include "overlay.h"
 
@@ -18,11 +19,16 @@ class App final {
   void RemoveTrayIcon();
   void ShowTrayMenu(POINT point);
   void HandleTrayCommand(UINT command);
+  void ApplyTheme(std::wstring_view id);
+  void RefreshGlobalShortcuts();
+  CaptureRequest RequestForHotkey(int id) const;
+  fs::path CaptureDirectory() const;
   void Notify(std::wstring_view title, std::wstring_view text, DWORD flags = NIIF_INFO);
   void RequestCapture(CaptureRequest request);
   void HandleOverlay(OverlayResult result);
   void CommitImage(const Image& image, bool temporary, bool forceSave = false);
   void StartTranslation(Image image, RECT screenRect, bool temporary);
+  void StartScrolling(RECT screenRect, bool temporary);
   void RestartLocalApi();
   void OpenSettings();
   static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
@@ -40,6 +46,8 @@ class App final {
   NOTIFYICONDATAW tray_{};
   UINT taskbarCreated_{};
   std::optional<CaptureRequest> delayedCapture_;
+  std::vector<Shortcut> shortcuts_;
+  std::shared_ptr<std::atomic_bool> scrollCancel_;
   static App* current_;
 };
 

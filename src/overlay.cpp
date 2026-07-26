@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "theme.h"
 #include "scroll_capture.h"
 #include <dwmapi.h>
 
@@ -78,7 +79,28 @@ int ModeIndex(CaptureMode mode) {
   return 0;
 }
 
+bool ActivateForCapture(HWND window, HWND source) {
+  const DWORD currentThread = GetCurrentThreadId();
+  const DWORD sourceThread = source && IsWindow(source)
+      ? GetWindowThreadProcessId(source, nullptr) : 0;
+  const bool attached = sourceThread && sourceThread != currentThread &&
+                        AttachThreadInput(currentThread, sourceThread, TRUE) != FALSE;
+
+  SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  BringWindowToTop(window);
+  SetActiveWindow(window);
+  SetFocus(window);
+  SetForegroundWindow(window);
+  const bool activated = GetForegroundWindow() == window;
+
+  if (attached) AttachThreadInput(currentThread, sourceThread, FALSE);
+  return activated;
+}
+
 }  // namespace
+
+HWND CaptureOverlay::activeWindow_ = nullptr;
 
 CaptureOverlay::CaptureOverlay(HINSTANCE instance, CaptureRequest request, OverlayCallback callback)
     : instance_(instance), request_(request), callback_(std::move(callback)) {}
@@ -93,6 +115,11 @@ bool CaptureOverlay::Start(HINSTANCE instance, CaptureRequest request,
   auto* overlay = new CaptureOverlay(instance, request, std::move(callback));
   if (!overlay->Create(suggestedRect)) { delete overlay; return false; }
   return true;
+}
+
+bool CaptureOverlay::CancelActive() {
+  if (!activeWindow_ || !IsWindow(activeWindow_)) return false;
+  return PostMessageW(activeWindow_, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE;
 }
 
 bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
@@ -117,6 +144,7 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
       RectWidth(desktop_.bounds), RectHeight(desktop_.bounds),
       nullptr, nullptr, instance_, this);
   if (!window_) return false;
+  activeWindow_ = window_;
 
   BuildModeBar();
   if (suggestedRect && IsUsefulRect(*suggestedRect)) {
@@ -128,7 +156,7 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
   }
   if (request_.mode == CaptureMode::Fullscreen) selection_ = desktop_.bounds;
   ShowWindow(window_, SW_SHOW);
-  SetForegroundWindow(window_);
+  ActivateForCapture(window_, request_.activationSource);
   SetCapture(window_);
   SetCursor(LoadCursorW(nullptr, IDC_CROSS));
   InvalidateRect(window_, nullptr, FALSE);
@@ -237,6 +265,7 @@ Image CaptureOverlay::RenderSelection() const {
 
 void CaptureOverlay::Finish(FinishAction action) {
   if (!window_) return;
+  if (activeWindow_ == window_) activeWindow_ = nullptr;
   ReleaseCapture();
   ShowWindow(window_, SW_HIDE);
   OverlayResult result;
@@ -270,7 +299,7 @@ void CaptureOverlay::Paint() {
     const RECT activeScreen = dragging_ ? selection_ : hover_;
     const bool hasActiveRect = IsUsefulRect(activeScreen);
     const RECT active = hasActiveRect ? ToClientRect(activeScreen) : RECT{};
-    Gdiplus::SolidBrush shade(Gdiplus::Color(148, 4, 7, 14));
+    Gdiplus::SolidBrush shade(CurrentTheme().overlayShade);
     if (!hasActiveRect) {
       graphics.FillRectangle(&shade, 0, 0, fullW, fullH);
     } else {
@@ -279,10 +308,10 @@ void CaptureOverlay::Paint() {
       graphics.FillRectangle(&shade, 0, active.top, std::max(0L, active.left), RectHeight(active));
       graphics.FillRectangle(&shade, active.right, active.top,
                              std::max(0L, fullW - active.right), RectHeight(active));
-      Gdiplus::Pen glow(Gdiplus::Color(80, 92, 222, 255), 5.0f);
+      Gdiplus::Pen glow(CurrentTheme().selectionGlow, 5.0f);
       graphics.DrawRectangle(&glow, active.left, active.top,
                              RectWidth(active) - 1, RectHeight(active) - 1);
-      Gdiplus::Pen border(Gdiplus::Color(255, 116, 225, 255), 1.5f);
+      Gdiplus::Pen border(CurrentTheme().selectionBorder, 1.5f);
       graphics.DrawRectangle(&border, active.left, active.top,
                              RectWidth(active) - 1, RectHeight(active) - 1);
       if (dragging_) {
@@ -291,10 +320,10 @@ void CaptureOverlay::Paint() {
         Gdiplus::RectF badge(static_cast<float>(active.left),
             static_cast<float>(std::max(94L, active.top - 31)), 108.0f, 25.0f);
         auto badgePath = RoundedPath(badge, 8.0f);
-        Gdiplus::SolidBrush badgeFill(Gdiplus::Color(225, 19, 26, 40));
+        Gdiplus::SolidBrush badgeFill(CurrentTheme().bgGradientStart);
         graphics.FillPath(&badgeFill, badgePath.get());
         DrawText(graphics, dimensions, badge, 9.0f,
-                 Gdiplus::Color(255, 242, 248, 255));
+                 CurrentTheme().textPrimary);
       }
     }
 
@@ -309,22 +338,22 @@ void CaptureOverlay::Paint() {
     auto barPath = RoundedPath(barRect, 21.0f);
     Gdiplus::LinearGradientBrush bar(
         Gdiplus::PointF(barRect.X, barRect.Y), Gdiplus::PointF(barRect.GetRight(), barRect.GetBottom()),
-        Gdiplus::Color(238, 27, 33, 49), Gdiplus::Color(244, 11, 15, 27));
+        CurrentTheme().bgGradientStart, CurrentTheme().bgGradientEnd);
     graphics.FillPath(&bar, barPath.get());
-    Gdiplus::Pen barBorder(Gdiplus::Color(105, 255, 255, 255), 1.0f);
+    Gdiplus::Pen barBorder(CurrentTheme().borderColor, 1.0f);
     graphics.DrawPath(&barBorder, barPath.get());
-    Gdiplus::Pen topShine(Gdiplus::Color(115, 126, 230, 255), 1.0f);
+    Gdiplus::Pen topShine(CurrentTheme().topShineColor, 1.0f);
     graphics.DrawLine(&topShine, static_cast<int>(modeBar_.left + 22),
                       static_cast<int>(modeBar_.top + 1),
                       static_cast<int>(modeBar_.right - 22),
                       static_cast<int>(modeBar_.top + 1));
     DrawText(graphics, L"捷截桀", Gdiplus::RectF(static_cast<float>(modeBar_.left + 14),
         static_cast<float>(modeBar_.top + 8), 90.0f, 31.0f), 10.5f,
-        Gdiplus::Color(255, 247, 250, 255), Gdiplus::FontStyleBold,
+        CurrentTheme().textPrimary, Gdiplus::FontStyleBold,
         Gdiplus::StringAlignmentNear);
     DrawText(graphics, L"CAPTURE", Gdiplus::RectF(static_cast<float>(modeBar_.left + 15),
         static_cast<float>(modeBar_.top + 35), 80.0f, 18.0f), 6.8f,
-        Gdiplus::Color(175, 111, 216, 255), Gdiplus::FontStyleBold,
+        CurrentTheme().textAccent, Gdiplus::FontStyleBold,
         Gdiplus::StringAlignmentNear);
 
     const int activeMode = ModeIndex(request_.mode);
@@ -338,48 +367,52 @@ void CaptureOverlay::Paint() {
           Gdiplus::LinearGradientBrush selected(
               Gdiplus::PointF(buttonRect.X, buttonRect.Y),
               Gdiplus::PointF(buttonRect.GetRight(), buttonRect.GetBottom()),
-              Gdiplus::Color(175, 57, 188, 241), Gdiplus::Color(150, 112, 80, 239));
+              CurrentTheme().accentGradStart, CurrentTheme().accentGradEnd);
           graphics.FillPath(&selected, buttonPath.get());
-          Gdiplus::Pen selectedBorder(Gdiplus::Color(125, 210, 248, 255), 1.0f);
+          Gdiplus::Pen selectedBorder(CurrentTheme().accentBorder, 1.0f);
           graphics.DrawPath(&selectedBorder, buttonPath.get());
         } else {
-          Gdiplus::SolidBrush hovered(Gdiplus::Color(38, 255, 255, 255));
+          const auto accent = CurrentTheme().accentPrimary;
+          Gdiplus::SolidBrush hovered(Gdiplus::Color(
+              38, accent.GetR(), accent.GetG(), accent.GetB()));
           graphics.FillPath(&hovered, buttonPath.get());
         }
       }
       DrawText(graphics, kModes[i].glyph,
           Gdiplus::RectF(static_cast<float>(button.left), static_cast<float>(button.top + 3),
                          static_cast<float>(RectWidth(button)), 20.0f), 10.0f,
-          Gdiplus::Color(255, 228, 247, 255), Gdiplus::FontStyleBold);
+          CurrentTheme().textPrimary, Gdiplus::FontStyleBold);
       DrawText(graphics, kModes[i].label,
           Gdiplus::RectF(static_cast<float>(button.left), static_cast<float>(button.top + 22),
                          static_cast<float>(RectWidth(button)), 22.0f), 8.0f,
-          Gdiplus::Color(235, 239, 244, 252));
+          CurrentTheme().textSecondary);
     }
 
     Gdiplus::RectF toggleRect(static_cast<float>(copyToggle_.left), static_cast<float>(copyToggle_.top),
                               static_cast<float>(RectWidth(copyToggle_)), static_cast<float>(RectHeight(copyToggle_)));
     auto togglePath = RoundedPath(toggleRect, 14.0f);
     const Gdiplus::Color toggleColor = request_.temporary
-        ? Gdiplus::Color(115, 43, 214, 196)
-        : Gdiplus::Color(hotCopyToggle_ ? 50 : 30, 255, 255, 255);
+        ? CurrentTheme().tempToggleFill
+        : Gdiplus::Color(hotCopyToggle_ ? 50 : 30,
+            CurrentTheme().accentPrimary.GetR(), CurrentTheme().accentPrimary.GetG(),
+            CurrentTheme().accentPrimary.GetB());
     Gdiplus::SolidBrush toggleFill(toggleColor);
     graphics.FillPath(&toggleFill, togglePath.get());
-    Gdiplus::Pen toggleBorder(request_.temporary ? Gdiplus::Color(160, 83, 242, 211)
-                                                 : Gdiplus::Color(65, 255, 255, 255), 1.0f);
+    Gdiplus::Pen toggleBorder(request_.temporary ? CurrentTheme().tempToggleBorder
+                                                 : CurrentTheme().borderColor, 1.0f);
     graphics.DrawPath(&toggleBorder, togglePath.get());
-    Gdiplus::SolidBrush statusDot(request_.temporary ? Gdiplus::Color(255, 76, 238, 194)
-                                                     : Gdiplus::Color(255, 119, 193, 255));
+    Gdiplus::SolidBrush statusDot(request_.temporary ? CurrentTheme().statusDotActive
+                                                     : CurrentTheme().statusDotNormal);
     graphics.FillEllipse(&statusDot, copyToggle_.left + 13, copyToggle_.top + 12, 8, 8);
     DrawText(graphics, request_.temporary ? L"仅复制 · 不保存" : L"保存并复制",
         Gdiplus::RectF(static_cast<float>(copyToggle_.left + 28), static_cast<float>(copyToggle_.top + 1),
                        static_cast<float>(RectWidth(copyToggle_) - 36), 24.0f), 8.8f,
-        Gdiplus::Color(255, 240, 247, 255), Gdiplus::FontStyleBold,
+        CurrentTheme().textPrimary, Gdiplus::FontStyleBold,
         Gdiplus::StringAlignmentNear);
     DrawText(graphics, L"Shift 切换",
         Gdiplus::RectF(static_cast<float>(copyToggle_.left + 28), static_cast<float>(copyToggle_.top + 20),
                        static_cast<float>(RectWidth(copyToggle_) - 36), 18.0f), 7.0f,
-        Gdiplus::Color(165, 189, 201, 220), Gdiplus::FontStyleRegular,
+        CurrentTheme().textMuted, Gdiplus::FontStyleRegular,
         Gdiplus::StringAlignmentNear);
   }
 
@@ -399,6 +432,7 @@ LRESULT CALLBACK CaptureOverlay::WindowProc(HWND window, UINT message, WPARAM wP
   if (!self) return DefWindowProcW(window, message, wParam, lParam);
   const LRESULT result = self->Handle(message, wParam, lParam);
   if (message == WM_NCDESTROY) {
+    if (activeWindow_ == window) activeWindow_ = nullptr;
     SetWindowLongPtrW(window, GWLP_USERDATA, 0);
     delete self;
   }

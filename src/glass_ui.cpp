@@ -1,4 +1,5 @@
 #include "glass_ui.h"
+#include "theme.h"
 #include <dwmapi.h>
 
 namespace feather {
@@ -41,12 +42,22 @@ void PaintGlassBackground(Gdiplus::Graphics& graphics, int width, int height,
       static_cast<float>(width - 1), static_cast<float>(height - 1)), radius);
   Gdiplus::LinearGradientBrush background(
       Gdiplus::PointF(0.0f, 0.0f), Gdiplus::PointF(static_cast<float>(width), static_cast<float>(height)),
-      Gdiplus::Color(242, 24, 27, 42), Gdiplus::Color(246, 11, 14, 25));
+      CurrentTheme().bgGradientStart, CurrentTheme().bgGradientEnd);
   graphics.FillPath(&background, path.get());
-  Gdiplus::Pen border(Gdiplus::Color(100, 255, 255, 255), 1.0f);
+  Gdiplus::Pen border(CurrentTheme().borderColor, 1.0f);
   graphics.DrawPath(&border, path.get());
-  Gdiplus::Pen shine(Gdiplus::Color(95, 129, 232, 255), 1.0f);
+  Gdiplus::Pen shine(CurrentTheme().topShineColor, 1.0f);
   graphics.DrawLine(&shine, 22.0f, 1.0f, static_cast<float>(width - 22), 1.0f);
+}
+
+Gdiplus::Color Opaque(Gdiplus::Color color) {
+  return Gdiplus::Color(255, color.GetR(), color.GetG(), color.GetB());
+}
+
+bool IsLightTheme() {
+  const COLORREF background = CurrentTheme().win32Bg;
+  return (GetRValue(background) * 299 + GetGValue(background) * 587 +
+          GetBValue(background) * 114) / 1000 >= 160;
 }
 
 void DrawText(Gdiplus::Graphics& graphics, std::wstring_view value,
@@ -107,7 +118,7 @@ void LayoutTrayMenu(TrayMenuState& state) {
       state.hitRects.push_back(RECT{});
       y += 13;
     } else {
-      state.hitRects.push_back(RECT{10, y, 310, y + 42});
+      state.hitRects.push_back(RECT{10, y, 382, y + 42});
       y += 42;
     }
   }
@@ -116,13 +127,13 @@ void LayoutTrayMenu(TrayMenuState& state) {
 void PaintTrayMenu(TrayMenuState& state) {
   PaintBuffered(state.window, [&](Gdiplus::Graphics& graphics, int width, int height) {
     PaintGlassBackground(graphics, width, height);
-    Gdiplus::SolidBrush glow(Gdiplus::Color(38, 68, 214, 255));
+    Gdiplus::SolidBrush glow(CurrentTheme().ambientGlowColor);
     graphics.FillEllipse(&glow, -40, -55, 190, 145);
     DrawText(graphics, L"捷截桀", Gdiplus::RectF(20, 10, 160, 29), 14.0f,
-             Gdiplus::Color(255, 246, 249, 255), Gdiplus::FontStyleBold);
+             CurrentTheme().textPrimary, Gdiplus::FontStyleBold);
     DrawText(graphics, L"快一点，也漂亮一点", Gdiplus::RectF(20, 34, 240, 20), 8.5f,
-             Gdiplus::Color(180, 191, 204, 224));
-    Gdiplus::SolidBrush live(Gdiplus::Color(255, 76, 230, 190));
+             CurrentTheme().textMuted);
+    Gdiplus::SolidBrush live(CurrentTheme().statusDotActive);
     graphics.FillEllipse(&live, width - 29, 25, 8, 8);
 
     for (size_t i = 0; i < state.items.size(); ++i) {
@@ -133,7 +144,7 @@ void PaintTrayMenu(TrayMenuState& state) {
           y = 62;
           for (size_t n = 0; n < i; ++n) y += state.items[n].separator ? 13 : 42;
         }
-        Gdiplus::Pen line(Gdiplus::Color(38, 255, 255, 255));
+        Gdiplus::Pen line(CurrentTheme().borderColor);
         graphics.DrawLine(&line, 21, y + 6, width - 21, y + 6);
         continue;
       }
@@ -142,19 +153,21 @@ void PaintTrayMenu(TrayMenuState& state) {
         auto pill = RoundedPath(Gdiplus::RectF(static_cast<float>(r.left), static_cast<float>(r.top + 2),
             static_cast<float>(RectWidth(r)), static_cast<float>(RectHeight(r) - 4)), 11.0f);
         const BYTE alpha = state.hover == static_cast<int>(i) ? 62 : 28;
-        Gdiplus::SolidBrush selected(Gdiplus::Color(alpha, 104, 191, 255));
+        const auto accent = CurrentTheme().accentPrimary;
+        Gdiplus::SolidBrush selected(Gdiplus::Color(
+            alpha, accent.GetR(), accent.GetG(), accent.GetB()));
         graphics.FillPath(&selected, pill.get());
       }
       DrawText(graphics, item.glyph,
           Gdiplus::RectF(static_cast<float>(r.left + 10), static_cast<float>(r.top), 28, 42), 12.0f,
-          Gdiplus::Color(255, 116, 220, 255), Gdiplus::FontStyleBold,
+          CurrentTheme().textAccent, Gdiplus::FontStyleBold,
           Gdiplus::StringAlignmentCenter);
       DrawText(graphics, item.label,
-          Gdiplus::RectF(static_cast<float>(r.left + 47), static_cast<float>(r.top), 176, 42), 10.0f,
-          Gdiplus::Color(246, 240, 245, 255), item.emphasized ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular);
+          Gdiplus::RectF(static_cast<float>(r.left + 47), static_cast<float>(r.top), 190, 42), 10.0f,
+          CurrentTheme().textPrimary, item.emphasized ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular);
       DrawText(graphics, item.shortcut,
-          Gdiplus::RectF(static_cast<float>(r.right - 85), static_cast<float>(r.top), 70, 42), 8.5f,
-          Gdiplus::Color(150, 180, 190, 210), Gdiplus::FontStyleRegular,
+          Gdiplus::RectF(static_cast<float>(r.right - 128), static_cast<float>(r.top), 112, 42), 8.5f,
+          CurrentTheme().textMuted, Gdiplus::FontStyleRegular,
           Gdiplus::StringAlignmentFar);
     }
   });
@@ -233,28 +246,28 @@ HBITMAP MakeThumbnail(const Image& image, int maxWidth, int maxHeight, int& widt
     Gdiplus::Graphics graphics(&target);
     graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
     graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    graphics.Clear(Gdiplus::Color(255, 14, 17, 25));
+    graphics.Clear(Opaque(CurrentTheme().bgGradientEnd));
     graphics.DrawImage(&source, Gdiplus::Rect(0, 0, width, height),
                        0, 0, image.width, image.height, Gdiplus::UnitPixel);
   }
   HBITMAP bitmap{};
-  target.GetHBITMAP(Gdiplus::Color(255, 14, 17, 25), &bitmap);
+  target.GetHBITMAP(Opaque(CurrentTheme().bgGradientEnd), &bitmap);
   return bitmap;
 }
 
 void PaintPreview(PreviewState& state) {
   PaintBuffered(state.window, [&](Gdiplus::Graphics& graphics, int width, int height) {
     PaintGlassBackground(graphics, width, height, 20.0f);
-    Gdiplus::SolidBrush glow(Gdiplus::Color(36, 78, 205, 255));
+    Gdiplus::SolidBrush glow(CurrentTheme().ambientGlowColor);
     graphics.FillEllipse(&glow, width - 130, -62, 180, 130);
-    Gdiplus::SolidBrush ok(Gdiplus::Color(255, 73, 226, 183));
+    Gdiplus::SolidBrush ok(CurrentTheme().statusDotActive);
     graphics.FillEllipse(&ok, 18, 20, 10, 10);
     DrawText(graphics, state.status, Gdiplus::RectF(38, 8, static_cast<float>(width - 58), 34),
-             10.5f, Gdiplus::Color(255, 246, 249, 255), Gdiplus::FontStyleBold);
+             10.5f, CurrentTheme().textPrimary, Gdiplus::FontStyleBold);
     const std::wstring dimensions = std::to_wstring(state.sourceWidth) + L" × " +
                                     std::to_wstring(state.sourceHeight);
     DrawText(graphics, dimensions, Gdiplus::RectF(18, 36, static_cast<float>(width - 36), 24),
-             8.5f, Gdiplus::Color(170, 185, 196, 216));
+             8.5f, CurrentTheme().textMuted);
 
     const int imageX = (width - state.thumbnailWidth) / 2;
     const int imageY = 66;
@@ -270,7 +283,7 @@ void PaintPreview(PreviewState& state) {
     SelectObject(source, old);
     DeleteDC(source);
     graphics.ReleaseHDC(dc);
-    Gdiplus::Pen imageBorder(Gdiplus::Color(95, 255, 255, 255), 1.0f);
+    Gdiplus::Pen imageBorder(CurrentTheme().borderColor, 1.0f);
     graphics.DrawRectangle(&imageBorder, imageX - 1, imageY - 1,
                            state.thumbnailWidth + 1, state.thumbnailHeight + 1);
   });
@@ -345,7 +358,7 @@ HICON CreateBrandIcon(int size) {
                             size * 0.27f);
     Gdiplus::LinearGradientBrush gradient(Gdiplus::PointF(0, 0),
         Gdiplus::PointF(static_cast<float>(size), static_cast<float>(size)),
-        Gdiplus::Color(255, 67, 223, 237), Gdiplus::Color(255, 112, 79, 241));
+        CurrentTheme().accentPrimary, CurrentTheme().accentSecondary);
     graphics.FillPath(&gradient, tile.get());
     Gdiplus::Pen mark(Gdiplus::Color(245, 255, 255, 255), std::max(1.4f, size * 0.075f));
     mark.SetStartCap(Gdiplus::LineCapRound);
@@ -368,14 +381,14 @@ HICON CreateBrandIcon(int size) {
 }
 
 void ApplyGlassEffect(HWND window, DWORD tint) {
-  BOOL dark = TRUE;
+  BOOL dark = IsLightTheme() ? FALSE : TRUE;
   DwmSetWindowAttribute(window, 20, &dark, sizeof(dark));
   const int corner = 2;
   DwmSetWindowAttribute(window, 33, &corner, sizeof(corner));
   auto setComposition = reinterpret_cast<SetWindowCompositionAttributeFn>(
       GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
   if (setComposition) {
-    AccentPolicy policy{4, 2, tint, 0};
+    AccentPolicy policy{4, 2, (tint == 0xD91E1B2A) ? CurrentTheme().windowTint : tint, 0};
     CompositionAttributeData data{19, &policy, sizeof(policy)};
     setComposition(window, &data);
   }
@@ -387,7 +400,7 @@ bool ShowGlassTrayMenu(HINSTANCE instance, HWND owner, POINT anchor,
   RegisterGlassClass(instance, kTrayMenuClass, TrayMenuProc);
   auto* state = new TrayMenuState{instance, owner, nullptr, std::move(items)};
   LayoutTrayMenu(*state);
-  constexpr int width = 320;
+  constexpr int width = 392;
   const int height = TrayHeight(state->items);
   MONITORINFO monitor{sizeof(monitor)};
   GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor);

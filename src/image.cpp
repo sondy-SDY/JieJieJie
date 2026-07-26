@@ -207,8 +207,16 @@ fs::path DefaultCaptureDirectory() {
   return result;
 }
 
-fs::path SaveDefault(const Image& image) {
-  fs::path path = DefaultCaptureDirectory() / TimestampFileName();
+fs::path ResolveCaptureDirectory(std::wstring_view configured) {
+  if (configured.empty()) return DefaultCaptureDirectory();
+  fs::path result(configured);
+  std::error_code error;
+  fs::create_directories(result, error);
+  return error ? DefaultCaptureDirectory() : result;
+}
+
+fs::path SaveDefault(const Image& image, const fs::path& directory) {
+  fs::path path = (directory.empty() ? DefaultCaptureDirectory() : directory) / TimestampFileName();
   return SavePng(image, path) ? path : fs::path{};
 }
 

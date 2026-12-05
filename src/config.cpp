@@ -28,9 +28,66 @@ int ReadInt(const wchar_t* section, const wchar_t* key, int fallback,
 bool WriteIni(const wchar_t* section, const wchar_t* key,
               std::wstring_view value, const fs::path& path) {
   std::wstring copy(value);
-  BOOL ok = WritePrivateProfileStringW(section, key, copy.c_str(), path.c_str());
-  WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
-  return ok != FALSE;
+  return WritePrivateProfileStringW(section, key, copy.c_str(), path.c_str()) != FALSE;
+}
+
+struct TemporaryFile {
+  fs::path path;
+  ~TemporaryFile() { if (!path.empty()) DeleteFileW(path.c_str()); }
+};
+
+std::mutex& PersistenceMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+bool CreateTemporaryFile(const fs::path& directory, TemporaryFile& file) {
+  GUID id{};
+  wchar_t name[40]{};
+  if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40)) return false;
+  file.path = directory / (std::wstring(L".jiejiejie-") + name + L".tmp");
+  HANDLE handle = CreateFileW(file.path.c_str(), GENERIC_WRITE, 0, nullptr,
+      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) { file.path.clear(); return false; }
+  return CloseHandle(handle) != FALSE;
+}
+
+bool WriteBytes(const fs::path& path, const BYTE* bytes, DWORD size) {
+  HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  DWORD written = 0;
+  const bool ok = WriteFile(handle, bytes, size, &written, nullptr) &&
+      written == size && FlushFileBuffers(handle);
+  const bool closed = CloseHandle(handle) != FALSE;
+  return ok && closed;
+}
+
+bool FlushFile(const fs::path& path) {
+  HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  const bool ok = FlushFileBuffers(handle) != FALSE;
+  const bool closed = CloseHandle(handle) != FALSE;
+  return ok && closed;
+}
+
+bool ReplaceAtomically(const fs::path& staged, const fs::path& destination) {
+  return MoveFileExW(staged.c_str(), destination.c_str(),
+      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+bool StageApiKey(std::wstring_view key, const fs::path& directory, TemporaryFile& staged) {
+  if (key.size() > MAXDWORD / sizeof(wchar_t)) return false;
+  DATA_BLOB in{static_cast<DWORD>(key.size() * sizeof(wchar_t)),
+               reinterpret_cast<BYTE*>(const_cast<wchar_t*>(key.data()))};
+  DATA_BLOB out{};
+  if (!CryptProtectData(&in, L"捷截桀 API key", nullptr, nullptr, nullptr,
+                        CRYPTPROTECT_UI_FORBIDDEN, &out)) return false;
+  const bool ok = CreateTemporaryFile(directory, staged) &&
+      WriteBytes(staged.path, out.pbData, out.cbData);
+  LocalFree(out.pbData);
+  return ok;
 }
 
 std::wstring RandomToken() {
@@ -81,7 +138,7 @@ fs::path Config::IniPath() { return DataDirectory() / L"settings.ini"; }
 Config Config::Load() {
   Config config;
   auto path = IniPath();
-  config.theme = ResolveThemeId(ReadIni(L"general", L"theme", L"aurora_purple", path));
+  config.theme = ResolveThemeId(ReadIni(L"general", L"theme", L"ripple_glass", path));
   SetCurrentTheme(config.theme);
   config.launchAtLogin = ReadBool(L"general", L"launch_at_login", true, path);
   config.saveByDefault = ReadBool(L"capture", L"save_by_default", true, path);
@@ -101,14 +158,17 @@ Config Config::Load() {
   config.apiToken = ReadIni(L"api", L"token", L"", path);
   if (config.apiToken.empty()) config.apiToken = RandomToken();
   config.aiEndpoint = ReadIni(L"ai", L"endpoint", config.aiEndpoint.c_str(), path);
+  config.aiProvider = ReadIni(L"ai", L"provider", L"custom", path);
   config.aiModel = ReadIni(L"ai", L"model", config.aiModel.c_str(), path);
   config.targetLanguage = ReadIni(L"ai", L"target_language", config.targetLanguage.c_str(), path);
+  if (config.targetLanguage.find_first_not_of(L" \t\r\n") == std::wstring::npos)
+    config.targetLanguage = L"简体中文";
   config.sourceLanguage = ReadIni(L"ai", L"source_language", L"auto", path);
   config.preferLocalOcr = ReadBool(L"ai", L"prefer_local_ocr", true, path);
   // Translation pins need OCR coordinates in order to erase and replace text
   // in-place. Keep reading the legacy flag, then migrate it to the layout-aware path.
   config.preferLocalOcr = true;
-  config.ocrLanguage = ReadIni(L"ai", L"ocr_language", L"", path);
+  config.ocrLanguage = NormalizeOcrLanguageTag(ReadIni(L"ai", L"ocr_language", L"", path));
   config.hotkeyRegion = ReadIni(L"hotkeys", L"region", L"PrtSc", path);
   config.hotkeyCopy = ReadIni(L"hotkeys", L"copy_only", L"Shift+PrtSc", path);
   config.hotkeyScroll = ReadIni(L"hotkeys", L"scroll", L"Ctrl+PrtSc", path);
@@ -120,7 +180,60 @@ Config Config::Load() {
 }
 
 bool Config::Save() const {
-  const auto path = IniPath();
+  return SaveWithApiKey(L"") == ConfigSaveResult::Saved;
+}
+
+ConfigSaveResult Config::SaveWithApiKey(std::wstring_view key) const {
+  return SaveWithApiKey(key, DataDirectory());
+}
+
+ConfigSaveResult Config::SaveWithApiKey(std::wstring_view key, const fs::path& saveDirectory) const {
+  const std::lock_guard lock(PersistenceMutex());
+  std::error_code error;
+  const fs::path directory = fs::absolute(saveDirectory, error);
+  if (error) return ConfigSaveResult::ConfigWriteFailed;
+  fs::create_directories(directory, error);
+  if (error) return ConfigSaveResult::ConfigWriteFailed;
+  const fs::path path = directory / L"settings.ini";
+  const DWORD attributes = GetFileAttributesW(path.c_str());
+  const DWORD attributeError = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+  const bool existed = attributes != INVALID_FILE_ATTRIBUTES;
+  if (!existed && attributeError != ERROR_FILE_NOT_FOUND && attributeError != ERROR_PATH_NOT_FOUND)
+    return ConfigSaveResult::ConfigWriteFailed;
+  TemporaryFile staged, previous, encrypted;
+  if (!CreateTemporaryFile(directory, staged)) return ConfigSaveResult::ConfigWriteFailed;
+  if (existed) {
+    // Preserve comments and unknown keys when editing a configuration written by
+    // a different version; never expose a partially rewritten live INI.
+    if (!CopyFileW(path.c_str(), staged.path.c_str(), FALSE)) return ConfigSaveResult::ConfigWriteFailed;
+  } else {
+    const BYTE bom[]{0xff, 0xfe};
+    if (!WriteBytes(staged.path, bom, sizeof(bom))) return ConfigSaveResult::ConfigWriteFailed;
+  }
+  if (!WriteIniFile(staged.path)) return ConfigSaveResult::ConfigWriteFailed;
+  if (!key.empty()) {
+    if (!StageApiKey(key, directory, encrypted)) return ConfigSaveResult::ApiKeyWriteFailed;
+    if (existed && (!CreateTemporaryFile(directory, previous) ||
+        !CopyFileW(path.c_str(), previous.path.c_str(), FALSE) || !FlushFile(previous.path)))
+      return ConfigSaveResult::ConfigWriteFailed;
+  }
+  if (!ReplaceAtomically(staged.path, path)) return ConfigSaveResult::ConfigWriteFailed;
+  if (key.empty() || ReplaceAtomically(encrypted.path, directory / L"secret.bin"))
+    return ConfigSaveResult::Saved;
+
+  // A failed key replacement leaves the old encrypted key intact. Restore the
+  // matching INI before returning failure, so an old key cannot use a new host.
+  const bool restored = existed ? ReplaceAtomically(previous.path, path)
+      : DeleteFileW(path.c_str()) != FALSE;
+  if (!restored) {
+    // Retain the encrypted-free INI snapshot for manual recovery.
+    previous.path.clear();
+    return ConfigSaveResult::RollbackFailed;
+  }
+  return ConfigSaveResult::ApiKeyWriteFailed;
+}
+
+bool Config::WriteIniFile(const fs::path& path) const {
   bool ok = true;
   auto wb = [&](const wchar_t* s, const wchar_t* k, bool v) {
     ok &= WriteIni(s, k, v ? L"1" : L"0", path);
@@ -128,7 +241,7 @@ bool Config::Save() const {
   auto wi = [&](const wchar_t* s, const wchar_t* k, int v) {
     ok &= WriteIni(s, k, std::to_wstring(v), path);
   };
-  ok &= WriteIni(L"general", L"theme", theme.empty() ? L"aurora_purple" : theme, path);
+  ok &= WriteIni(L"general", L"theme", theme.empty() ? L"ripple_glass" : theme, path);
   wb(L"general", L"launch_at_login", launchAtLogin);
   wb(L"capture", L"save_by_default", saveByDefault);
   wb(L"capture", L"play_sound", playSound);
@@ -142,6 +255,7 @@ bool Config::Save() const {
   wi(L"api", L"port", apiPort);
   ok &= WriteIni(L"api", L"token", apiToken, path);
   ok &= WriteIni(L"ai", L"endpoint", aiEndpoint, path);
+  ok &= WriteIni(L"ai", L"provider", aiProvider, path);
   ok &= WriteIni(L"ai", L"model", aiModel, path);
   ok &= WriteIni(L"ai", L"target_language", targetLanguage, path);
   ok &= WriteIni(L"ai", L"source_language", sourceLanguage, path);
@@ -153,7 +267,10 @@ bool Config::Save() const {
   ok &= WriteIni(L"hotkeys", L"window", hotkeyWindow, path);
   ok &= WriteIni(L"hotkeys", L"pin", hotkeyPin, path);
   ok &= WriteIni(L"pins", L"groups", pinGroups, path);
-  return ok;
+  // A profile-cache flush returns zero even on success; validate the individual
+  // writes above and the actual file flush instead.
+  WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+  return ok && FlushFile(path);
 }
 
 std::wstring Config::LoadApiKey() const {
@@ -172,16 +289,11 @@ std::wstring Config::LoadApiKey() const {
 }
 
 bool Config::SaveApiKey(std::wstring_view key) const {
-  DATA_BLOB in{static_cast<DWORD>(key.size() * sizeof(wchar_t)),
-               reinterpret_cast<BYTE*>(const_cast<wchar_t*>(key.data()))};
-  DATA_BLOB out{};
-  if (!CryptProtectData(&in, L"捷截桀 API key", nullptr, nullptr, nullptr,
-                        CRYPTPROTECT_UI_FORBIDDEN, &out)) return false;
-  const fs::path path = DataDirectory() / L"secret.bin";
-  std::ofstream output(path, std::ios::binary | std::ios::trunc);
-  output.write(reinterpret_cast<const char*>(out.pbData), out.cbData);
-  LocalFree(out.pbData);
-  return output.good();
+  const std::lock_guard lock(PersistenceMutex());
+  const fs::path directory = DataDirectory();
+  TemporaryFile staged;
+  return StageApiKey(key, directory, staged) &&
+      ReplaceAtomically(staged.path, directory / L"secret.bin");
 }
 
 bool Config::ApplyAutorun(bool enabled) const {

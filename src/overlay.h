@@ -24,6 +24,7 @@ class CaptureOverlay final {
   bool Create(std::optional<RECT> suggestedRect);
   void Paint();
   void Finish(FinishAction action);
+  void BeginReleaseAnimation(FinishAction action);
   FinishAction CurrentAction() const;
   Image RenderSelection() const;
   void UpdateHover(POINT screen);
@@ -46,10 +47,18 @@ class CaptureOverlay final {
   CaptureRequest request_;
   OverlayCallback callback_;
   POINT dragStart_{};
+  POINT cursorClient_{};
+  bool hasCursor_{false};
   RECT selection_{};
   RECT hover_{};
   bool dragging_{false};
   bool modeBarPressed_{false};
+  bool finishing_{false};
+  bool animatingRelease_{false};
+  ULONGLONG releaseStartMs_{0};
+  FinishAction pendingAction_{FinishAction::Commit};
+  Image pendingImage_;
+  float uiScale_{1.0f};
   RECT modeBar_{};
   RECT copyToggle_{};
   std::vector<RECT> modeButtons_;

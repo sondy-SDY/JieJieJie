@@ -4,10 +4,17 @@
 
 namespace feather {
 
+struct PinTranslation {
+  Image originalImage;
+  std::wstring sourceText;
+  std::wstring translatedText;
+};
+
 class PinWindow final {
  public:
   static bool Create(HINSTANCE instance, Image image, const RECT& screenRect,
-                     fs::path captureDirectory = {});
+                     fs::path captureDirectory = {},
+                     std::optional<PinTranslation> translation = std::nullopt);
   static void ConfigureGroups(std::wstring_view serialized,
                               std::function<void(std::wstring)> changed = {});
   static size_t Count();
@@ -18,7 +25,8 @@ class PinWindow final {
  private:
   enum class EditTool : uint8_t { Pen, Rectangle, Arrow, Mosaic };
 
-  PinWindow(HINSTANCE instance, Image image, RECT screenRect, fs::path captureDirectory);
+  PinWindow(HINSTANCE instance, Image image, RECT screenRect, fs::path captureDirectory,
+            std::optional<PinTranslation> translation);
   ~PinWindow();
   bool Show();
   void Paint();
@@ -26,6 +34,7 @@ class PinWindow final {
   void ShowMenu(POINT screen);
   void ExecuteMenuCommand(UINT command);
   void RefreshBitmap();
+  const Image& ActiveDisplayImage() const;
   void SetEditTool(EditTool tool);
   void PushUndo();
   void Undo();
@@ -44,6 +53,8 @@ class PinWindow final {
   Image image_;
   RECT screenRect_{};
   fs::path captureDirectory_;
+  std::optional<PinTranslation> translation_;
+  bool showingOriginal_{false};
   HBITMAP bitmap_{};
   BYTE opacity_{255};
   double zoom_{1.0};

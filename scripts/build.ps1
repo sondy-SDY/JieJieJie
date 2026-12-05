@@ -16,7 +16,12 @@ ctest --test-dir $Build -C $Configuration --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw "Tests failed ($LASTEXITCODE)." }
 
 if ($Install) {
-    Get-Process $ProductName, "FeatherShot" -ErrorAction SilentlyContinue | Stop-Process -Force
+    $running = Get-Process $ProductName, "FeatherShot" -ErrorAction SilentlyContinue
+    if ($running) {
+        $running | Stop-Process -Force
+        $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 150
+    }
     $Destination = Join-Path $env:LOCALAPPDATA $ProductName
     New-Item -ItemType Directory -Force $Destination | Out-Null
     New-Item -ItemType Directory -Force (Join-Path $Destination "scripts") | Out-Null

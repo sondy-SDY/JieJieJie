@@ -4,6 +4,14 @@
 
 namespace feather {
 
+struct AiProviderPreset {
+  std::wstring id, name, endpoint, model, description;
+};
+
+const std::vector<AiProviderPreset>& GetAiProviderPresets();
+const AiProviderPreset* FindAiProviderPreset(std::wstring_view id);
+bool IsValidAiEndpoint(std::wstring_view endpoint);
+
 struct TranslationBlock {
   RECT bounds{};
   std::wstring sourceText;
@@ -23,6 +31,8 @@ struct TranslationResult {
 // complete Responses / Chat Completions URL. Base URLs resolve to Chat
 // Completions because that is the broadly supported compatible API.
 std::wstring NormalizeAiEndpoint(std::wstring_view endpoint);
+std::wstring ExtractAiResponseText(std::string_view json);
+std::vector<std::wstring> ParseTranslationArray(std::string_view text);
 TranslationResult TranslateImage(const Image& image, const Config& config);
 std::vector<TranslationBlock> RunWindowsOcr(const Image& image, const Config& config,
                                             std::wstring& error);

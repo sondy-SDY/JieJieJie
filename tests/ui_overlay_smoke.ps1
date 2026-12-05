@@ -104,9 +104,13 @@ if ($preview -eq [IntPtr]::Zero) { throw "Capture preview was not shown after ca
 if (-not [FeatherOverlaySmoke]::IsClipboardFormatAvailable(8)) {
     throw "Clipboard lost the Windows CF_DIB image format."
 }
-if (-not [FeatherOverlaySmoke]::IsClipboardFormatAvailable(13)) {
-    throw "Clipboard did not expose CF_UNICODETEXT for terminal paste."
+if ([FeatherOverlaySmoke]::IsClipboardFormatAvailable(13)) {
+    throw "Default image copy exposed path text and can hijack paste in image-capable apps."
 }
+# Path copy is an explicit user action. It must replace, rather than accompany,
+# the default image formats; Copy Image then restores image-only contents.
+[void][FeatherOverlaySmoke]::PostMessage($preview, 0x0111, 204, [IntPtr]::Zero)
+Start-Sleep -Milliseconds 400
 $terminalClipboard = $null
 if ([FeatherOverlaySmoke]::OpenClipboard([IntPtr]::Zero)) {
     $clipboardMemory = [FeatherOverlaySmoke]::GetClipboardData(13)
@@ -123,6 +127,12 @@ if ($terminalClipboard -notmatch "^'/mnt/[a-z]/.+\.png'$") {
 $linuxClipboardPath = $terminalClipboard.Trim("'")
 & wsl.exe -e test -f $linuxClipboardPath
 if ($LASTEXITCODE -ne 0) { throw "Clipboard bridge file is not accessible from WSL: $linuxClipboardPath" }
+[void][FeatherOverlaySmoke]::PostMessage($preview, 0x0111, 201, [IntPtr]::Zero)
+Start-Sleep -Milliseconds 200
+if (-not [FeatherOverlaySmoke]::IsClipboardFormatAvailable(8) -or
+    [FeatherOverlaySmoke]::IsClipboardFormatAvailable(13)) {
+    throw "Copy Image did not restore an image-only clipboard after explicit path copy."
+}
 $previewRect = [FeatherOverlaySmoke+Rect]::new()
 [void][FeatherOverlaySmoke]::GetWindowRect($preview, [ref]$previewRect)
 if ($previewRect.right -le $bounds.Left -or $previewRect.left -ge $bounds.Right -or

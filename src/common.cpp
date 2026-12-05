@@ -2,6 +2,16 @@
 
 namespace feather {
 
+UINT EffectiveMonitorDpi(HMONITOR monitor) {
+  using GetMonitorDpiFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+  static HMODULE shcore = LoadLibraryW(L"shcore.dll");
+  static auto getDpi = shcore ? reinterpret_cast<GetMonitorDpiFn>(
+      GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+  UINT x = 96, y = 96;
+  if (getDpi && SUCCEEDED(getDpi(monitor, 0, &x, &y)) && x) return x;
+  return GetDpiForSystem();
+}
+
 std::wstring Utf8ToWide(std::string_view value) {
   if (value.empty()) return {};
   const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
@@ -94,6 +104,55 @@ std::optional<std::wstring> QueryValue(std::wstring_view url, std::wstring_view 
     at = end + 1;
   }
   return std::nullopt;
+}
+
+std::wstring NormalizeOcrLanguageTag(std::wstring_view value) {
+  const size_t first = value.find_first_not_of(L" \t\r\n");
+  if (first == std::wstring_view::npos) return {};
+  const size_t last = value.find_last_not_of(L" \t\r\n");
+  std::wstring text(value.substr(first, last - first + 1));
+
+  std::wstring lower = text;
+  for (wchar_t& ch : lower) ch = static_cast<wchar_t>(std::towlower(ch));
+  std::replace(lower.begin(), lower.end(), L'_', L'-');
+
+  if (lower == L"auto" || lower == L"自动" || lower == L"默认" || lower == L"default") return {};
+  if (lower == L"zh" || lower == L"zh-cn" || lower == L"zh-hans" ||
+      text == L"中文" || text == L"简体中文") return L"zh-Hans";
+  if (lower == L"zh-tw" || lower == L"zh-hk" || lower == L"zh-hant" ||
+      text == L"繁体中文") return L"zh-Hant";
+  if (lower == L"en" || lower == L"en-us" || text == L"英文" || text == L"英语") return L"en-US";
+  if (lower == L"ja" || lower == L"ja-jp" || text == L"日文" || text == L"日语") return L"ja";
+  if (lower == L"ko" || lower == L"ko-kr" || text == L"韩文" || text == L"韩语") return L"ko";
+
+  std::replace(text.begin(), text.end(), L'_', L'-');
+  if (text.size() < 2 || text.size() > 35) return {};
+  // A valid BCP-47 tag consists of ASCII alphanumeric subtags separated by '-'.
+  size_t subtagLen = 0;
+  size_t primaryLen = 0;
+  bool inPrimary = true;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const wchar_t ch = text[i];
+    if (ch == L'-') {
+      if (subtagLen == 0) return {};
+      if (inPrimary) {
+        primaryLen = subtagLen;
+        inPrimary = false;
+      }
+      subtagLen = 0;
+      continue;
+    }
+    const bool alpha = (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+    const bool digit = ch >= L'0' && ch <= L'9';
+    if (!alpha && !digit) return {};
+    if (inPrimary && !alpha) return {};
+    ++subtagLen;
+    if (subtagLen > 8) return {};
+  }
+  if (subtagLen == 0) return {};
+  if (inPrimary) primaryLen = subtagLen;
+  if (primaryLen < 2 || primaryLen > 3) return {};
+  return text;
 }
 
 }  // namespace feather

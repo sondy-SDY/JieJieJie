@@ -21,6 +21,32 @@ void MakeOpaque(Image& image) {
   for (size_t i = 3; i < image.pixels.size(); i += 4) image.pixels[i] = 255;
 }
 
+class GlobalMemory {
+ public:
+  explicit GlobalMemory(size_t bytes) : handle_(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes)) {}
+  ~GlobalMemory() { if (handle_) GlobalFree(handle_); }
+  GlobalMemory(const GlobalMemory&) = delete;
+  GlobalMemory& operator=(const GlobalMemory&) = delete;
+  void* Lock() const { return handle_ ? GlobalLock(handle_) : nullptr; }
+  void Unlock() const { GlobalUnlock(handle_); }
+  bool Publish(UINT format) {
+    if (!format || !handle_ || !SetClipboardData(format, handle_)) return false;
+    handle_ = nullptr;  // Windows owns the allocation after publication.
+    return true;
+  }
+ private:
+  HGLOBAL handle_{};
+};
+
+bool OpenClipboardWithRetry(HWND owner) {
+  if (!owner || !IsWindow(owner)) return false;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (OpenClipboard(owner)) return true;
+    if (attempt != 7) Sleep(15);
+  }
+  return false;
+}
+
 }  // namespace
 
 VirtualDesktop CaptureDesktop() {
@@ -73,6 +99,7 @@ Image CropImage(const VirtualDesktop& desktop, const RECT& screenRect) {
 }
 
 Image CropImage(const Image& source, const RECT& localRect) {
+  if (source.empty()) return {};
   RECT rect{std::clamp(localRect.left, 0L, static_cast<LONG>(source.width)),
             std::clamp(localRect.top, 0L, static_cast<LONG>(source.height)),
             std::clamp(localRect.right, 0L, static_cast<LONG>(source.width)),
@@ -101,52 +128,94 @@ HBITMAP CreateBitmap(const Image& image) {
   return result;
 }
 
-bool CopyImageToClipboard(HWND owner, const Image& image,
-                          std::wstring_view terminalText) {
-  if (image.empty() || !OpenClipboard(owner)) return false;
-  EmptyClipboard();
-  const size_t bytes = sizeof(BITMAPINFOHEADER) + image.pixels.size();
-  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-  if (!memory) { CloseClipboard(); return false; }
-  auto* raw = static_cast<uint8_t*>(GlobalLock(memory));
+bool CopyImageToClipboard(HWND owner, const Image& image) {
+  if (image.empty()) return false;
+  const size_t dibStride = (static_cast<size_t>(image.width) * 3 + 3) & ~size_t{3};
+  const size_t dibBytes = dibStride * static_cast<size_t>(image.height);
+  const size_t pixelBytes = static_cast<size_t>(image.stride()) * image.height;
+  if (dibBytes > MAXDWORD || pixelBytes > MAXDWORD) return false;
+  // Prepare before opening/emptying the clipboard. Allocation/encoding failures
+  // leave the previous user's clipboard untouched. 24-bit DIB works in older
+  // apps; DIBV5 and PNG retain alpha for modern editors.
+  GlobalMemory dib(sizeof(BITMAPINFOHEADER) + dibBytes);
+  auto* raw = static_cast<uint8_t*>(dib.Lock());
+  if (!raw) return false;
   auto* header = reinterpret_cast<BITMAPINFOHEADER*>(raw);
   *header = {};
   header->biSize = sizeof(BITMAPINFOHEADER);
   header->biWidth = image.width;
   header->biHeight = image.height;
   header->biPlanes = 1;
-  header->biBitCount = 32;
+  header->biBitCount = 24;
   header->biCompression = BI_RGB;
-  header->biSizeImage = static_cast<DWORD>(image.pixels.size());
+  header->biSizeImage = static_cast<DWORD>(dibBytes);
   uint8_t* target = raw + sizeof(BITMAPINFOHEADER);
   for (int y = 0; y < image.height; ++y) {
-    std::memcpy(target + static_cast<size_t>(image.height - 1 - y) * image.stride(),
-                image.row(y), image.stride());
-  }
-  GlobalUnlock(memory);
-  const bool imageCopied = SetClipboardData(CF_DIB, memory) != nullptr;
-  if (!imageCopied) {
-    GlobalFree(memory);
-    CloseClipboard();
-    return false;
-  }
-  bool textCopied = terminalText.empty();
-  if (!terminalText.empty()) {
-    const size_t textBytes = (terminalText.size() + 1) * sizeof(wchar_t);
-    HGLOBAL textMemory = GlobalAlloc(GMEM_MOVEABLE, textBytes);
-    if (textMemory) {
-      auto* textTarget = static_cast<wchar_t*>(GlobalLock(textMemory));
-      if (textTarget) {
-        std::memcpy(textTarget, terminalText.data(), terminalText.size() * sizeof(wchar_t));
-        textTarget[terminalText.size()] = L'\0';
-        GlobalUnlock(textMemory);
-        textCopied = SetClipboardData(CF_UNICODETEXT, textMemory) != nullptr;
+    uint8_t* row = target + static_cast<size_t>(image.height - 1 - y) * dibStride;
+    const uint8_t* source = image.row(y);
+    for (int x = 0; x < image.width; ++x) {
+      const unsigned alpha = source[x * 4 + 3];
+      for (int c = 0; c < 3; ++c) {
+        row[x * 3 + c] = static_cast<uint8_t>((source[x * 4 + c] * alpha +
+                                             255 * (255 - alpha) + 127) / 255);
       }
-      if (!textCopied) GlobalFree(textMemory);
     }
   }
+  dib.Unlock();
+  GlobalMemory v5(sizeof(BITMAPV5HEADER) + pixelBytes);
+  bool v5Ready = false;
+  if (auto* data = static_cast<uint8_t*>(v5.Lock())) {
+    auto* v5Header = reinterpret_cast<BITMAPV5HEADER*>(data);
+    v5Header->bV5Size = sizeof(BITMAPV5HEADER);
+    v5Header->bV5Width = image.width;
+    v5Header->bV5Height = -image.height;
+    v5Header->bV5Planes = 1;
+    v5Header->bV5BitCount = 32;
+    v5Header->bV5Compression = BI_BITFIELDS;
+    v5Header->bV5SizeImage = static_cast<DWORD>(pixelBytes);
+    v5Header->bV5RedMask = 0x00FF0000;
+    v5Header->bV5GreenMask = 0x0000FF00;
+    v5Header->bV5BlueMask = 0x000000FF;
+    v5Header->bV5AlphaMask = 0xFF000000;
+    v5Header->bV5CSType = LCS_sRGB;
+    v5Header->bV5Intent = LCS_GM_IMAGES;
+    std::memcpy(data + sizeof(BITMAPV5HEADER), image.pixels.data(), pixelBytes);
+    v5.Unlock();
+    v5Ready = true;
+  }
+  const auto png = EncodePng(image);
+  GlobalMemory pngMemory(png.size());
+  bool pngReady = false;
+  if (!png.empty()) {
+    if (void* data = pngMemory.Lock()) {
+      std::memcpy(data, png.data(), png.size());
+      pngMemory.Unlock();
+      pngReady = true;
+    }
+  }
+  if (!OpenClipboardWithRetry(owner)) return false;
+  if (!EmptyClipboard()) { CloseClipboard(); return false; }
+  const bool copied = dib.Publish(CF_DIB);
+  if (copied) {
+    if (v5Ready) v5.Publish(CF_DIBV5);
+    if (pngReady) pngMemory.Publish(RegisterClipboardFormatW(L"PNG"));
+  }
   CloseClipboard();
-  return imageCopied && textCopied;
+  return copied;
+}
+
+bool CopyTextToClipboard(HWND owner, std::wstring_view text) {
+  if (text.empty() || text.size() > MAXDWORD / sizeof(wchar_t) - 1) return false;
+  GlobalMemory memory((text.size() + 1) * sizeof(wchar_t));
+  auto* target = static_cast<wchar_t*>(memory.Lock());
+  if (!target) return false;
+  std::memcpy(target, text.data(), text.size() * sizeof(wchar_t));
+  target[text.size()] = L'\0';
+  memory.Unlock();
+  if (!OpenClipboardWithRetry(owner)) return false;
+  const bool copied = EmptyClipboard() && memory.Publish(CF_UNICODETEXT);
+  CloseClipboard();
+  return copied;
 }
 
 bool SavePng(const Image& image, const fs::path& path) {
@@ -248,7 +317,9 @@ fs::path SaveClipboardBridge(const Image& image) {
 }
 
 std::wstring WslPathForWindowsPath(const fs::path& path) {
-  std::wstring windows = fs::absolute(path).wstring();
+  std::error_code error;
+  std::wstring windows = fs::absolute(path, error).wstring();
+  if (error || windows.empty()) return {};
   std::replace(windows.begin(), windows.end(), L'\\', L'/');
   std::wstring linux;
   if (windows.size() >= 3 && std::iswalpha(windows[0]) && windows[1] == L':' &&
@@ -257,7 +328,12 @@ std::wstring WslPathForWindowsPath(const fs::path& path) {
     linux.push_back(static_cast<wchar_t>(std::towlower(windows[0])));
     linux.append(windows.substr(2));
   } else {
-    linux = windows;
+    // \wsl.localhost\Distro\home\... and \wsl$\Distro\home\...
+    const size_t prefix = windows.rfind(L"//wsl.localhost/", 0) == 0 ? 16 :
+                          windows.rfind(L"//wsl$/", 0) == 0 ? 7 : 0;
+    const size_t slash = prefix ? windows.find(L'/', prefix) : std::wstring::npos;
+    if (slash == std::wstring::npos) return {};
+    linux = windows.substr(slash);
   }
   std::wstring quoted = L"'";
   for (wchar_t value : linux) {

@@ -70,10 +70,12 @@ inline int RectHeight(const RECT& r) { return r.bottom - r.top; }
 inline bool IsUsefulRect(const RECT& r) { return RectWidth(r) >= 2 && RectHeight(r) >= 2; }
 
 std::wstring Utf8ToWide(std::string_view value);
+UINT EffectiveMonitorDpi(HMONITOR monitor);
 std::string WideToUtf8(std::wstring_view value);
 std::wstring GetLastErrorText(DWORD error = GetLastError());
 std::wstring QuoteArg(std::wstring_view value);
 std::wstring UrlDecode(std::wstring_view value);
 std::optional<std::wstring> QueryValue(std::wstring_view url, std::wstring_view key);
+std::wstring NormalizeOcrLanguageTag(std::wstring_view value);
 
 }  // namespace feather

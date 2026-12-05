@@ -1,11 +1,11 @@
-param(
+﻿param(
     [string]$DarkOutputPath = (Join-Path $env:TEMP "jiejiejie-settings-theme-dark.png"),
     [string]$LightOutputPath = (Join-Path $env:TEMP "jiejiejie-settings-theme-light.png")
 )
 
 $ErrorActionPreference = "Stop"
 $ProductName = "$([char]0x6377)$([char]0x622A)$([char]0x6840)"
-$SettingsTitle = "$ProductName $([char]0x8BBE)$([char]0x7F6E)"
+$SettingsTitle = "$ProductName · $([char]0x8BBE)$([char]0x7F6E)"
 $PinTitle = "$ProductName $([char]0x8D34)$([char]0x5C4F)"
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
@@ -21,6 +21,8 @@ public static class JieJieJieThemeSmoke {
     public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     public static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
@@ -134,16 +136,17 @@ $cloaked = 0
 if ($cloaked -ne 0) { throw "Settings window is DWM-cloaked (value $cloaked)." }
 [JieJieJieThemeSmoke]::ForceForeground($settings)
 Start-Sleep -Milliseconds 150
-$themeBox = [JieJieJieThemeSmoke]::GetDlgItem($settings, 111)
+$content = [JieJieJieThemeSmoke]::FindWindowEx($settings, [IntPtr]::Zero, "FeatherShot.SettingsContent", $null)
+$themeBox = [JieJieJieThemeSmoke]::GetDlgItem($content, 110)
 if ($themeBox -eq [IntPtr]::Zero) { throw "Theme selector was not found." }
 $themeCount = [JieJieJieThemeSmoke]::SendMessage($themeBox, 0x0146, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
-if ($themeCount -lt 8) { throw "Expected at least 8 themes, got $themeCount." }
+if ($themeCount -ne 4) { throw "Expected 4 curated themes, got $themeCount." }
 $originalSelection = [JieJieJieThemeSmoke]::SendMessage($themeBox, 0x0147, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
 Capture-Window $settings $DarkOutputPath
 
-# Select pure_light (index 5), then deliver CBN_SELCHANGE.
-[void][JieJieJieThemeSmoke]::SendMessage($themeBox, 0x014E, [IntPtr]5, [IntPtr]::Zero)
-$command = [IntPtr]((1 -shl 16) -bor 111)
+# Select frosted_paper (index 3), then deliver CBN_SELCHANGE.
+[void][JieJieJieThemeSmoke]::SendMessage($themeBox, 0x014E, [IntPtr]3, [IntPtr]::Zero)
+$command = [IntPtr]((1 -shl 16) -bor 110)
 [void][JieJieJieThemeSmoke]::SendMessage($settings, 0x0111, $command, $themeBox)
 Start-Sleep -Milliseconds 350
 Capture-Window $settings $LightOutputPath
@@ -152,7 +155,8 @@ Capture-Window $settings $LightOutputPath
 [void][JieJieJieThemeSmoke]::SendMessage($settings, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
 [void][JieJieJieThemeSmoke]::PostMessage($main, 0x8003, [IntPtr]::Zero, [IntPtr]::Zero)
 $settings = Wait-ForWindow "FeatherShot.Settings" $SettingsTitle
-$themeBox = [JieJieJieThemeSmoke]::GetDlgItem($settings, 111)
+$content = [JieJieJieThemeSmoke]::FindWindowEx($settings, [IntPtr]::Zero, "FeatherShot.SettingsContent", $null)
+$themeBox = [JieJieJieThemeSmoke]::GetDlgItem($content, 110)
 $restoredSelection = [JieJieJieThemeSmoke]::SendMessage($themeBox, 0x0147, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
 [void][JieJieJieThemeSmoke]::SendMessage($settings, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
 if ($restoredSelection -ne $originalSelection) {

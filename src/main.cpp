@@ -32,11 +32,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     return 0;
   }
 
-  App app(instance);
   int result = 1;
-  if (app.Initialize()) {
-    if (!externalUrl.empty()) app.HandleExternalUrl(externalUrl);
-    result = app.Run();
+  {
+    App app(instance);
+    if (app.Initialize()) {
+      if (!externalUrl.empty()) app.HandleExternalUrl(externalUrl);
+      result = app.Run();
+    }
   }
   if (mutex) CloseHandle(mutex);
   Gdiplus::GdiplusShutdown(gdiplusToken);

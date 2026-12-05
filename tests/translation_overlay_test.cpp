@@ -50,6 +50,12 @@ int main() {
   ok = ok && rendered.row(5)[5 * 4 + 0] == 11;
   ok = ok && rendered.row(5)[5 * 4 + 1] == 77;
   ok = ok && rendered.row(5)[5 * 4 + 2] == 153;
+
+  feather::Image visionRendered = feather::RenderVisionTranslationOverlay(
+      source, L"这是一段直译的屏幕文本");
+  ok = ok && !visionRendered.empty() && visionRendered.pixels != source.pixels;
+  ok = ok && visionRendered.width == source.width && visionRendered.height == source.height;
+
   Gdiplus::GdiplusShutdown(token);
   if (!ok) {
     std::cerr << "translation overlay did not erase and redraw only the OCR region: before="

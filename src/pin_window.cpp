@@ -8,7 +8,8 @@ namespace feather {
 namespace {
 
 constexpr wchar_t kPinClass[] = L"FeatherShot.PinWindow";
-constexpr UINT kMenuCopy = 1, kMenuSave = 2, kMenuOpacity = 3, kMenuClose = 4;
+constexpr UINT kMenuCopy = 1, kMenuSave = 2, kMenuOpacity = 3, kMenuClose = 4,
+               kMenuToggleOriginal = 5, kMenuCopyTranslatedText = 6, kMenuCopySourceText = 7;
 constexpr UINT kMenuPen = 10, kMenuRectangle = 11, kMenuArrow = 12,
                kMenuMosaic = 13, kMenuUndo = 14, kMenuRotate = 15,
                kMenuFinishEdit = 16;
@@ -207,9 +208,9 @@ const wchar_t* EditToolName(int tool) {
 std::vector<PinWindow*> PinWindow::pins_;
 
 PinWindow::PinWindow(HINSTANCE instance, Image image, RECT screenRect,
-                     fs::path captureDirectory)
+                     fs::path captureDirectory, std::optional<PinTranslation> translation)
     : instance_(instance), image_(std::move(image)), screenRect_(screenRect),
-      captureDirectory_(std::move(captureDirectory)) {}
+      captureDirectory_(std::move(captureDirectory)), translation_(std::move(translation)) {}
 
 PinWindow::~PinWindow() {
   if (bitmap_) DeleteObject(bitmap_);
@@ -217,10 +218,10 @@ PinWindow::~PinWindow() {
 }
 
 bool PinWindow::Create(HINSTANCE instance, Image image, const RECT& screenRect,
-                       fs::path captureDirectory) {
+                       fs::path captureDirectory, std::optional<PinTranslation> translation) {
   if (image.empty()) return false;
   auto* pin = new PinWindow(instance, std::move(image), screenRect,
-                            std::move(captureDirectory));
+                            std::move(captureDirectory), std::move(translation));
   if (!pin->Show()) { delete pin; return false; }
   return true;
 }
@@ -294,8 +295,9 @@ void PinWindow::Paint() {
   PatBlt(buffer, 0, 0, width, height, BLACKNESS);
   SetStretchBltMode(buffer, HALFTONE);
   SetBrushOrgEx(buffer, 0, 0, nullptr);
+  const Image& active = ActiveDisplayImage();
   StretchBlt(buffer, 1, 1, width - 2, height - 2,
-             source, 0, 0, image_.width, image_.height, SRCCOPY);
+             source, 0, 0, active.width, active.height, SRCCOPY);
   SelectObject(source, old);
   DeleteDC(source);
 
@@ -319,7 +321,7 @@ void PinWindow::Paint() {
     std::wstring status = L"编辑 · ";
     status += EditToolName(static_cast<int>(editTool_));
     status += L"   1–4 切换  Ctrl+Z 撤销  Enter 完成";
-    Gdiplus::Font font(L"Microsoft YaHei UI", 8.2f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::Font font(L"Microsoft YaHei UI", 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::SolidBrush text(CurrentTheme().textPrimary);
     Gdiplus::RectF box(15.0f, 7.0f, static_cast<float>(barWidth - 18), 29.0f);
     Gdiplus::StringFormat format;
@@ -334,9 +336,16 @@ void PinWindow::Paint() {
   EndPaint(window_, &paint);
 }
 
+const Image& PinWindow::ActiveDisplayImage() const {
+  if (showingOriginal_ && translation_ && !translation_->originalImage.empty()) {
+    return translation_->originalImage;
+  }
+  return image_;
+}
+
 void PinWindow::RefreshBitmap() {
   if (bitmap_) DeleteObject(bitmap_);
-  bitmap_ = CreateBitmap(image_);
+  bitmap_ = CreateBitmap(ActiveDisplayImage());
   InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -357,6 +366,10 @@ void PinWindow::ResizeBy(double factor, POINT anchor) {
 }
 
 void PinWindow::SetEditTool(EditTool tool) {
+  if (showingOriginal_) {
+    showingOriginal_ = false;
+    RefreshBitmap();
+  }
   editing_ = true;
   editTool_ = tool;
   SetCursor(LoadCursorW(nullptr, IDC_CROSS));
@@ -471,6 +484,19 @@ void PinWindow::ShowMenu(POINT screen) {
   HMENU menu = CreatePopupMenu();
   HMENU edit = CreatePopupMenu();
   HMENU groups = CreatePopupMenu();
+  if (translation_) {
+    if (!translation_->originalImage.empty()) {
+      AppendMenuW(menu, MF_STRING, kMenuToggleOriginal,
+                  showingOriginal_ ? L"显示译文画面" : L"对比原图画面");
+    }
+    if (!translation_->translatedText.empty()) {
+      AppendMenuW(menu, MF_STRING, kMenuCopyTranslatedText, L"复制译文文本");
+    }
+    if (!translation_->sourceText.empty()) {
+      AppendMenuW(menu, MF_STRING, kMenuCopySourceText, L"复制原文文本");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  }
   AppendMenuW(menu, MF_STRING, kMenuCopy, L"复制到剪贴板");
   AppendMenuW(menu, MF_STRING, kMenuSave, L"另存为…");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -521,9 +547,18 @@ void PinWindow::ShowMenu(POINT screen) {
 }
 
 void PinWindow::ExecuteMenuCommand(UINT command) {
-  if (command == kMenuCopy) {
-    const fs::path bridge = SaveClipboardBridge(image_);
-    CopyImageToClipboard(window_, image_, bridge.empty() ? std::wstring{} : WslPathForWindowsPath(bridge));
+  if (command == kMenuToggleOriginal && translation_ && !translation_->originalImage.empty()) {
+    showingOriginal_ = !showingOriginal_;
+    RefreshBitmap();
+  } else if (command == kMenuCopyTranslatedText && translation_ && !translation_->translatedText.empty()) {
+    CopyTextToClipboard(window_, translation_->translatedText);
+  } else if (command == kMenuCopySourceText && translation_ && !translation_->sourceText.empty()) {
+    CopyTextToClipboard(window_, translation_->sourceText);
+  } else if (command == kMenuCopy) {
+    if (!CopyImageToClipboard(window_, ActiveDisplayImage())) {
+      MessageBoxW(window_, L"剪贴板暂时被其他程序占用，请稍后重试。",
+                  L"复制图片失败", MB_OK | MB_ICONWARNING);
+    }
   } else if (command == kMenuSave) {
     wchar_t file[MAX_PATH] = L"捷截桀.png";
     OPENFILENAMEW dialog{sizeof(dialog)};
@@ -536,7 +571,7 @@ void PinWindow::ExecuteMenuCommand(UINT command) {
     dialog.lpstrInitialDir = initialDirectory.c_str();
     dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     dialog.lpstrDefExt = L"png";
-    if (GetSaveFileNameW(&dialog)) SavePng(image_, file);
+    if (GetSaveFileNameW(&dialog)) SavePng(ActiveDisplayImage(), file);
   } else if (command == kMenuOpacity) {
     opacity_ = opacity_ == 255 ? 170 : 255;
     SetLayeredWindowAttributes(window_, 0, opacity_, LWA_ALPHA);

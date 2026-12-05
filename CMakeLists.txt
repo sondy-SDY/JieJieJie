@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(JieJieJie VERSION 0.4.0 LANGUAGES CXX RC)
+project(JieJieJie VERSION 0.5.0 LANGUAGES CXX RC)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -54,6 +54,31 @@ add_custom_command(TARGET JieJieJie POST_BUILD
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(config_test tests/config_test.cpp
+    src/common.cpp src/config.cpp src/theme.cpp src/image.cpp)
+  target_compile_features(config_test PRIVATE cxx_std_20)
+  target_compile_options(config_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>)
+  target_compile_definitions(config_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)
+  target_include_directories(config_test PRIVATE src)
+  target_link_libraries(config_test PRIVATE
+    gdiplus crypt32 shlwapi shell32 ole32 oleaut32 windowscodecs)
+  add_test(NAME config COMMAND config_test)
+  add_executable(clipboard_test tests/clipboard_test.cpp
+    src/common.cpp src/config.cpp src/theme.cpp src/image.cpp)
+  target_compile_features(clipboard_test PRIVATE cxx_std_20)
+  target_compile_options(clipboard_test PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>)
+  target_compile_definitions(clipboard_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX STRICT
+    WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)
+  target_include_directories(clipboard_test PRIVATE src)
+  target_link_libraries(clipboard_test PRIVATE
+    gdiplus crypt32 shlwapi shell32 ole32 oleaut32 windowscodecs)
+  add_test(NAME clipboard COMMAND clipboard_test)
+  set_tests_properties(clipboard PROPERTIES RUN_SERIAL TRUE)
   add_executable(scroll_stitch_test
     tests/scroll_stitch_test.cpp
     src/common.cpp src/config.cpp src/theme.cpp src/image.cpp src/scroll_capture.cpp

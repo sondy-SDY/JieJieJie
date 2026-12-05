@@ -117,6 +117,8 @@ bool App::Initialize() {
 int App::Run() {
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+    if (HandleSettingsMessage(&message)) continue;
+    if (HandleCapturePreviewMessage(&message)) continue;
     TranslateMessage(&message);
     DispatchMessageW(&message);
   }
@@ -156,38 +158,34 @@ void App::Notify(std::wstring_view title, std::wstring_view text, DWORD flags) {
 
 void App::ShowTrayMenu(POINT point) {
   std::vector<TrayMenuItem> items = {
-    {MenuRegion, L"▣", L"区域截图", config_.hotkeyRegion, false, true},
-    {MenuTemporary, L"◎", L"仅复制截图", config_.hotkeyCopy},
-    {0, L"", L"", L"", true},
-    {MenuScroll, L"↕", L"滚动长截图", config_.hotkeyScroll},
-    {MenuTranslate, L"文", L"识图翻译", L""},
-    {MenuPin, L"◇", L"截图并贴屏", config_.hotkeyPin},
-    {MenuFullscreen, L"□", L"全屏截图", L""},
-    {MenuDelay3, L"◷", L"3 秒延时截图", L""},
-    {0, L"", L"", L"", true},
+    {MenuRegion, UiIcon::Region, L"区域截图", config_.hotkeyRegion, false, true},
+    {MenuTemporary, UiIcon::Copy, L"仅复制截图", config_.hotkeyCopy},
+    {0, UiIcon::Region, L"", L"", true},
+    {MenuScroll, UiIcon::Scroll, L"滚动长截图", config_.hotkeyScroll},
+    {MenuTranslate, UiIcon::Translate, L"识图翻译", L""},
+    {MenuPin, UiIcon::Pin, L"截图并贴屏", config_.hotkeyPin},
+    {MenuFullscreen, UiIcon::Fullscreen, L"全屏截图", L""},
+    {MenuDelay3, UiIcon::Delay, L"3 秒延时截图", L""},
+    {0, UiIcon::Region, L"", L"", true},
   };
 
-  // 主题切换：菜单里只放一行轮换项（主题已有 10+ 个，平铺会把菜单撑得没法用），
-  // 精确挑选走设置窗口的下拉框。当前主题名显示在右侧快捷键位，取中文短名以免撑破菜单宽度。
-  std::wstring themeName = GetTheme(config_.theme).name;
-  if (const size_t paren = themeName.find(L" ("); paren != std::wstring::npos) {
-    themeName.resize(paren);
-  }
-  items.push_back({MenuNextTheme, L"🎨", L"换个主题", themeName});
+  const Theme& theme = GetTheme(config_.theme);
+  items.push_back({MenuNextTheme, UiIcon::Theme, L"切换风格",
+                   theme.shortName.empty() ? theme.name : theme.shortName});
 
   if (PinWindow::Count() > 0) {
-    items.push_back({0, L"", L"", L"", true});
-    items.push_back({MenuTogglePins, L"◉", L"显示/隐藏全部贴图",
+    items.push_back({0, UiIcon::Region, L"", L"", true});
+    items.push_back({MenuTogglePins, UiIcon::TogglePins, L"显示/隐藏全部贴图",
                      std::to_wstring(PinWindow::Count()) + L" 张"});
-    items.push_back({MenuArrangePins, L"▦", L"按分组整理贴图", L""});
-    items.push_back({MenuClosePins, L"×", L"关闭全部贴图", L""});
+    items.push_back({MenuArrangePins, UiIcon::ArrangePins, L"按分组整理贴图", L""});
+    items.push_back({MenuClosePins, UiIcon::ClosePins, L"关闭全部贴图", L""});
   }
 
-  items.push_back({0, L"", L"", L"", true});
-  items.push_back({MenuOpenFolder, L"▰", L"打开截图目录", L""});
-  items.push_back({MenuSettings, L"⚙", L"设置", L""});
-  items.push_back({0, L"", L"", L"", true});
-  items.push_back({MenuExit, L"×", L"退出捷截桀", L""});
+  items.push_back({0, UiIcon::Region, L"", L"", true});
+  items.push_back({MenuOpenFolder, UiIcon::Folder, L"打开截图目录", L""});
+  items.push_back({MenuSettings, UiIcon::Settings, L"设置", L""});
+  items.push_back({0, UiIcon::Region, L"", L"", true});
+  items.push_back({MenuExit, UiIcon::Close, L"退出捷截桀", L""});
 
   if (!ShowGlassTrayMenu(instance_, window_, point, std::move(items))) {
     Notify(L"菜单打开失败", L"无法创建托盘菜单。", NIIF_WARNING);
@@ -199,7 +197,16 @@ void App::ApplyTheme(std::wstring_view id) {
   config_.theme = resolved;
   SetCurrentTheme(resolved);
   config_.Save();
-  Notify(L"主题已切换", GetTheme(resolved).name);
+  HICON nextIcon = CreateBrandIcon(32);
+  if (nextIcon) {
+    tray_.uFlags = NIF_ICON;
+    tray_.hIcon = nextIcon;
+    Shell_NotifyIconW(NIM_MODIFY, &tray_);
+    if (appIcon_) DestroyIcon(appIcon_);
+    appIcon_ = nextIcon;
+  }
+  const Theme& theme = GetTheme(resolved);
+  Notify(L"主题风格已切换 · " + theme.shortName, theme.releaseEffect);
 }
 
 void App::HandleTrayCommand(UINT command) {
@@ -227,6 +234,10 @@ void App::HandleTrayCommand(UINT command) {
 
 void App::RequestCapture(CaptureRequest request) {
   if (capturing_) return;
+  // Resolve the default once so the live Shift toggle always reflects the
+  // actual outcome, including when automatic saving is disabled in settings.
+  request.temporary = request.temporary || !config_.saveByDefault;
+  if (!DismissCapturePreview()) return;
   capturing_ = true;
   if (!request.activationSource) request.activationSource = GetForegroundWindow();
   std::optional<RECT> suggested;
@@ -269,19 +280,21 @@ void App::HandleOverlay(OverlayResult result) {
 }
 
 void App::CommitImage(const Image& image, bool temporary, bool forceSave) {
+  if (image.empty()) return;
+  // Publish pixels first. A slow or unavailable save directory must not prevent
+  // an otherwise valid screenshot from being pasted into another application.
+  const bool copied = CopyImageToClipboard(window_, image);
+  const bool shouldSave = !temporary || forceSave;
   fs::path saved;
-  if ((!temporary && config_.saveByDefault) || forceSave) saved = SaveDefault(image, CaptureDirectory());
-  const fs::path bridge = saved.empty() ? SaveClipboardBridge(image) : saved;
-  const std::wstring terminalPath = bridge.empty() ? std::wstring{} : WslPathForWindowsPath(bridge);
-  const bool copied = CopyImageToClipboard(window_, image, terminalPath);
-  if (config_.playSound) MessageBeep(MB_OK);
+  if (shouldSave) saved = SaveDefault(image, CaptureDirectory());
+  if (config_.playSound && copied) MessageBeep(MB_OK);
   std::wstring status;
-  if (!saved.empty() && copied) status = L"已保存并复制";
+  if (!saved.empty() && copied) status = L"图片已复制 · 已保存";
   else if (!saved.empty()) status = L"已保存 · 剪贴板写入失败";
-  else if (copied && temporary) status = L"已复制 · WSL 已就绪";
-  else if (copied) status = L"已复制 · WSL 已就绪";
-  else status = L"截图完成 · 剪贴板写入失败";
-  ShowCapturePreview(instance_, image, std::move(status), bridge);
+  else if (copied && shouldSave) status = L"图片已复制 · 保存失败，可重试";
+  else if (copied) status = L"图片已复制 · 可直接粘贴";
+  else status = L"复制失败 · 点击下方按钮重试";
+  ShowCapturePreview(instance_, image, std::move(status), saved);
 }
 
 void App::StartTranslation(Image image, RECT screenRect, bool temporary) {
@@ -366,6 +379,17 @@ void App::OpenSettings() {
   ShowSettingsWindow(instance_, window_, &config_, [this] {
     RefreshGlobalShortcuts();
     RestartLocalApi();
+    HICON nextIcon = CreateBrandIcon(32);
+    if (nextIcon) {
+      tray_.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+      tray_.hIcon = nextIcon;
+      const std::wstring tip = L"捷截桀 · " + config_.hotkeyRegion + L" 截图 · " +
+                               config_.hotkeyScroll + L" 滚动长图";
+      wcsncpy_s(tray_.szTip, tip.c_str(), _TRUNCATE);
+      Shell_NotifyIconW(NIM_MODIFY, &tray_);
+      if (appIcon_) DestroyIcon(appIcon_);
+      appIcon_ = nextIcon;
+    }
   });
 }
 
@@ -381,6 +405,12 @@ void App::HandleExternalUrl(std::wstring_view url) {
 LRESULT CALLBACK App::KeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
   if (code == HC_ACTION && current_) {
     const auto* key = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+    if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+      if (key->vkCode == current_->heldCaptureKey_) {
+        current_->heldCaptureKey_ = 0;
+        return 1;
+      }
+    }
     if (key->vkCode == VK_ESCAPE && current_->capturing_) {
       if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
         PostMessageW(current_->window_, kCancelCaptureMessage, 0, 0);
@@ -401,6 +431,8 @@ LRESULT CALLBACK App::KeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
       if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) modifiers |= MOD_WIN;
       for (int id = HotkeyRegion; id <= HotkeyPin; ++id) {
         if (!ShortcutMatches(current_->shortcuts_[id - HotkeyRegion], key->vkCode, modifiers)) continue;
+        if (current_->heldCaptureKey_ == key->vkCode) return 1;
+        current_->heldCaptureKey_ = key->vkCode;
         CaptureRequest request = current_->RequestForHotkey(id);
         const WPARAM packed = static_cast<WPARAM>(request.mode) | (request.temporary ? 0x100 : 0);
         PostMessageW(current_->window_, kStartCaptureMessage, packed,
@@ -472,9 +504,18 @@ LRESULT App::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
       std::unique_ptr<TranslationCompletion> completion(
           reinterpret_cast<TranslationCompletion*>(lParam));
       if (completion->result.ok) {
-        Image translated = RenderTranslationOverlay(completion->source, completion->result.blocks);
-        CommitImage(translated, completion->temporary);
-        PinWindow::Create(instance_, std::move(translated), completion->screenRect, CaptureDirectory());
+        DismissCapturePreview();
+        Image translated = !completion->result.blocks.empty()
+            ? RenderTranslationOverlay(completion->source, completion->result.blocks)
+            : RenderVisionTranslationOverlay(completion->source, completion->result.text);
+        CopyImageToClipboard(window_, translated);
+        if (!completion->temporary) SaveDefault(translated, CaptureDirectory());
+        PinTranslation pinInfo;
+        pinInfo.originalImage = std::move(completion->source);
+        pinInfo.sourceText = std::move(completion->result.recognizedText);
+        pinInfo.translatedText = std::move(completion->result.text);
+        PinWindow::Create(instance_, std::move(translated), completion->screenRect,
+                          CaptureDirectory(), std::move(pinInfo));
       } else {
         ShowCapturePreview(instance_, completion->source, L"翻译失败 · 未修改原图");
         MessageBoxW(window_, completion->result.error.c_str(), L"捷截桀 翻译失败",

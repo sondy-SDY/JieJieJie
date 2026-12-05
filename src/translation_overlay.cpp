@@ -95,22 +95,25 @@ void Fill(Image& image, RECT bounds, const std::array<uint8_t, 3>& color) {
 }
 
 void DrawBlock(Gdiplus::Graphics& graphics, const BlockStyle& style) {
-  const float width = static_cast<float>(RectWidth(style.bounds));
-  const float height = static_cast<float>(RectHeight(style.bounds));
-  if (width < 3 || height < 3 || style.text.empty()) return;
+  const float rawWidth = static_cast<float>(RectWidth(style.bounds));
+  const float rawHeight = static_cast<float>(RectHeight(style.bounds));
+  if (rawWidth < 3 || rawHeight < 3 || style.text.empty()) return;
+  const float padX = rawWidth > 24.0f ? 2.0f : 0.0f;
+  const float width = rawWidth - padX * 2.0f;
+  const float height = rawHeight;
   Gdiplus::StringFormat format;
-  format.SetAlignment(Gdiplus::StringAlignmentCenter);
+  const bool wideLine = rawWidth > rawHeight * 3.0f;
+  format.SetAlignment(wideLine ? Gdiplus::StringAlignmentNear : Gdiplus::StringAlignmentCenter);
   format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
   format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-  format.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
-  const Gdiplus::RectF layout(static_cast<float>(style.bounds.left),
+  if (rawHeight < 30.0f) format.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
+  const Gdiplus::RectF layout(static_cast<float>(style.bounds.left) + padX,
       static_cast<float>(style.bounds.top), width, height);
-  float fontSize = std::clamp(height * 0.78f, 7.0f, 48.0f);
+  float fontSize = std::clamp(height * 0.76f, 8.0f, 44.0f);
   std::unique_ptr<Gdiplus::Font> font;
-  for (; fontSize >= 7.0f; fontSize -= 1.0f) {
+  for (; fontSize >= 8.0f; fontSize -= 1.0f) {
     auto candidate = std::make_unique<Gdiplus::Font>(L"Microsoft YaHei UI", fontSize,
-        fontSize <= 13.0f ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
-        Gdiplus::UnitPixel);
+        Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::RectF measured;
     graphics.MeasureString(style.text.c_str(), static_cast<INT>(style.text.size()),
         candidate.get(), Gdiplus::RectF(0, 0, width, height * 4), &format, &measured);
@@ -149,6 +152,46 @@ Image RenderTranslationOverlay(const Image& source,
   graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
   graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
   for (const auto& style : styles) DrawBlock(graphics, style);
+  graphics.Flush(Gdiplus::FlushIntentionSync);
+  return result;
+}
+
+Image RenderVisionTranslationOverlay(const Image& source,
+                                     std::wstring_view translatedText) {
+  if (source.empty() || translatedText.empty()) return source;
+  Image result = source;
+  Gdiplus::Bitmap bitmap(result.width, result.height, result.stride(),
+      PixelFormat32bppARGB, result.pixels.data());
+  Gdiplus::Graphics graphics(&bitmap);
+  graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+  graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+  Gdiplus::SolidBrush scrim(Gdiplus::Color(218, 16, 20, 30));
+  graphics.FillRectangle(&scrim, 0, 0, result.width, result.height);
+
+  const float pad = std::clamp(std::min(result.width, result.height) * 0.06f, 8.0f, 22.0f);
+  const float availW = std::max(24.0f, static_cast<float>(result.width) - pad * 2.0f);
+  const float availH = std::max(24.0f, static_cast<float>(result.height) - pad * 2.0f);
+  Gdiplus::RectF layout(pad, pad, availW, availH);
+  Gdiplus::StringFormat format;
+  format.SetAlignment(Gdiplus::StringAlignmentNear);
+  format.SetLineAlignment(Gdiplus::StringAlignmentNear);
+  format.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
+
+  std::wstring text(translatedText);
+  float fontSize = std::clamp(availH * 0.14f, 11.0f, 22.0f);
+  std::unique_ptr<Gdiplus::Font> font;
+  for (; fontSize >= 10.0f; fontSize -= 1.0f) {
+    auto candidate = std::make_unique<Gdiplus::Font>(L"Microsoft YaHei UI", fontSize,
+        Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::RectF measured;
+    graphics.MeasureString(text.c_str(), static_cast<INT>(text.size()),
+        candidate.get(), Gdiplus::RectF(0, 0, availW, availH * 3.0f), &format, &measured);
+    font = std::move(candidate);
+    if (measured.Height <= availH + 2.0f) break;
+  }
+  Gdiplus::SolidBrush brush(Gdiplus::Color(255, 240, 246, 255));
+  graphics.DrawString(text.c_str(), static_cast<INT>(text.size()), font.get(), layout, &format, &brush);
   graphics.Flush(Gdiplus::FlushIntentionSync);
   return result;
 }

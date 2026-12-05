@@ -41,6 +41,7 @@ class App final {
   HICON appIcon_{};
   bool fallbackHotkeys_{false};
   bool capturing_{false};
+  UINT heldCaptureKey_{};
   Config config_;
   LocalApiServer api_;
   NOTIFYICONDATAW tray_{};

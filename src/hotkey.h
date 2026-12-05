@@ -14,8 +14,31 @@ struct Shortcut {
   friend bool operator==(const Shortcut&, const Shortcut&) = default;
 };
 
+enum class HotkeySlot : uint8_t {
+  Region,
+  CopyOnly,
+  Scroll,
+  Window,
+  Pin,
+  RepeatLast,
+  Ocr,
+  Record,
+  PinClipboard,
+  ToggleGhostPins,
+  HistoryGallery,
+  ColorPicker
+};
+
+struct HotkeyConflict {
+  size_t firstIndex{};
+  size_t secondIndex{};
+  std::wstring normalized;
+};
+
 std::optional<Shortcut> ParseShortcut(std::wstring_view text);
 std::wstring FormatShortcut(const Shortcut& shortcut);
+std::wstring NormalizeShortcutString(std::wstring_view text);
 bool ShortcutMatches(const Shortcut& shortcut, UINT virtualKey, UINT modifiers);
+std::vector<HotkeyConflict> FindHotkeyConflicts(const std::vector<std::wstring>& bindings);
 
 }  // namespace feather

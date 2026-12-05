@@ -1,6 +1,35 @@
 #include "common.h"
+#include <cstdio>
 
 namespace feather {
+namespace {
+
+struct RtlOsVersionInfoW {
+  ULONG dwOSVersionInfoSize;
+  ULONG dwMajorVersion;
+  ULONG dwMinorVersion;
+  ULONG dwBuildNumber;
+  ULONG dwPlatformId;
+  WCHAR szCSDVersion[128];
+};
+
+bool IsReservedWindowsName(std::wstring_view name) {
+  if (name.empty() || name.size() > 4) return false;
+  std::wstring upper;
+  upper.reserve(name.size());
+  for (wchar_t ch : name) {
+    upper.push_back(static_cast<wchar_t>(std::towupper(ch)));
+  }
+  if (upper == L"CON" || upper == L"PRN" || upper == L"AUX" || upper == L"NUL") return true;
+  if (upper.size() == 4 &&
+      ((upper.rfind(L"COM", 0) == 0) || (upper.rfind(L"LPT", 0) == 0)) &&
+      upper[3] >= L'1' && upper[3] <= L'9') {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 UINT EffectiveMonitorDpi(HMONITOR monitor) {
   using GetMonitorDpiFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
@@ -127,7 +156,6 @@ std::wstring NormalizeOcrLanguageTag(std::wstring_view value) {
 
   std::replace(text.begin(), text.end(), L'_', L'-');
   if (text.size() < 2 || text.size() > 35) return {};
-  // A valid BCP-47 tag consists of ASCII alphanumeric subtags separated by '-'.
   size_t subtagLen = 0;
   size_t primaryLen = 0;
   bool inPrimary = true;
@@ -153,6 +181,133 @@ std::wstring NormalizeOcrLanguageTag(std::wstring_view value) {
   if (inPrimary) primaryLen = subtagLen;
   if (primaryLen < 2 || primaryLen > 3) return {};
   return text;
+}
+
+bool IsWindows11OrLater() {
+  static const bool isWin11 = [] {
+    using RtlGetVersionFn = LONG(WINAPI*)(RtlOsVersionInfoW*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto rtlGetVersion = ntdll ? reinterpret_cast<RtlGetVersionFn>(
+        GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
+    if (!rtlGetVersion) return false;
+    RtlOsVersionInfoW info{};
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (rtlGetVersion(&info) != 0) return false;
+    return info.dwMajorVersion > 10 ||
+           (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000);
+  }();
+  return isWin11;
+}
+
+bool IsSystemReducedMotionEnabled() {
+  BOOL animationsEnabled = TRUE;
+  if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animationsEnabled, 0)) {
+    return animationsEnabled == FALSE;
+  }
+  return false;
+}
+
+fs::path ExecutableFilePath() {
+  std::vector<wchar_t> buffer(32768);
+  const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+  return fs::path(std::wstring(buffer.data(), size));
+}
+
+fs::path ExecutableDirectoryPath() {
+  return ExecutableFilePath().parent_path();
+}
+
+std::string JsonEscapeUtf8(std::string_view utf8) {
+  std::string result;
+  result.reserve(utf8.size() + 16);
+  for (unsigned char ch : utf8) {
+    switch (ch) {
+      case '\"': result += "\\\""; break;
+      case '\\': result += "\\\\"; break;
+      case '\b': result += "\\b"; break;
+      case '\f': result += "\\f"; break;
+      case '\n': result += "\\n"; break;
+      case '\r': result += "\\r"; break;
+      case '\t': result += "\\t"; break;
+      default:
+        if (ch < 0x20) {
+          char escaped[8]{};
+          sprintf_s(escaped, "\\u%04x", ch);
+          result += escaped;
+        } else {
+          result.push_back(static_cast<char>(ch));
+        }
+    }
+  }
+  return result;
+}
+
+std::string JsonEscape(std::wstring_view value) {
+  return JsonEscapeUtf8(WideToUtf8(value));
+}
+
+std::wstring FormatByteSize(uint64_t bytes) {
+  wchar_t buffer[64]{};
+  if (bytes < 1024) {
+    swprintf_s(buffer, L"%llu B", static_cast<unsigned long long>(bytes));
+  } else if (bytes < 1024ull * 1024ull) {
+    swprintf_s(buffer, L"%.1f KB", static_cast<double>(bytes) / 1024.0);
+  } else if (bytes < 1024ull * 1024ull * 1024ull) {
+    swprintf_s(buffer, L"%.2f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+  } else {
+    swprintf_s(buffer, L"%.2f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+  }
+  return buffer;
+}
+
+std::wstring SanitizeFilenameSegment(std::wstring_view raw) {
+  std::wstring out;
+  out.reserve(raw.size());
+  for (wchar_t ch : raw) {
+    if (ch < 0x20 || ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+        ch == L'?' || ch == L'\"' || ch == L'<' || ch == L'>' || ch == L'|') {
+      if (!out.empty() && out.back() != L'_') out.push_back(L'_');
+    } else {
+      out.push_back(ch);
+    }
+  }
+  while (!out.empty() && (out.front() == L' ' || out.front() == L'.')) out.erase(out.begin());
+  while (!out.empty() && (out.back() == L' ' || out.back() == L'.' || out.back() == L'_')) {
+    out.pop_back();
+  }
+  if (out.size() > 80) out.resize(80);
+  while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) out.pop_back();
+  if (IsReservedWindowsName(out)) out = L"_" + out;
+  return out;
+}
+
+std::wstring ActiveWindowProcessName(HWND hwnd) {
+  HWND target = hwnd ? hwnd : GetForegroundWindow();
+  if (!target) return {};
+  DWORD pid = 0;
+  GetWindowThreadProcessId(target, &pid);
+  if (!pid) return {};
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return {};
+  wchar_t path[MAX_PATH * 4]{};
+  DWORD size = _countof(path);
+  std::wstring result;
+  if (QueryFullProcessImageNameW(process, 0, path, &size) && size > 0) {
+    result = SanitizeFilenameSegment(fs::path(std::wstring(path, size)).stem().wstring());
+  }
+  CloseHandle(process);
+  return result;
+}
+
+std::wstring ActiveWindowTitle(HWND hwnd) {
+  HWND target = hwnd ? hwnd : GetForegroundWindow();
+  if (!target) return {};
+  const int len = GetWindowTextLengthW(target);
+  if (len <= 0) return {};
+  std::wstring title(static_cast<size_t>(len) + 1, L'\0');
+  const int copied = GetWindowTextW(target, title.data(), len + 1);
+  title.resize(copied > 0 ? static_cast<size_t>(copied) : 0);
+  return title;
 }
 
 }  // namespace feather

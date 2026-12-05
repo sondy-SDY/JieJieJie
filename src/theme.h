@@ -4,10 +4,10 @@
 namespace feather {
 
 enum class ThemeStyle : uint8_t {
-  RippleGlass,   // 流光涟漪：液态玻璃 + 松手向四周涟漪扩散
-  StudioMono,    // 胶片取景：中性零色偏 + 直角L卡尺 + 三分构图线 + 快门闪拍
-  CyberHud,      // 赛博光栅：45°切角几何 + 全屏准星参考线 + 脉冲冲击波
-  FrostedPaper   // 晨光素纸：明亮磨砂纸面 + 轻柔雾遮罩 + 墨韵光晕扩散
+  RippleGlass,   // Liquid glass + 3-ring ripple release
+  StudioMono,    // Neutral viewfinder + L-calipers + rule-of-thirds + shutter flash
+  CyberHud,      // 45° chamfered octagon + crosshair guides + scanline shockwave
+  FrostedPaper   // Light frosted glass + airy mist veil + ink bloom
 };
 
 struct Theme {
@@ -16,6 +16,11 @@ struct Theme {
   std::wstring shortName;
   std::wstring description;
   std::wstring releaseEffect;
+
+  std::wstring nameEn;
+  std::wstring shortNameEn;
+  std::wstring descriptionEn;
+  std::wstring releaseEffectEn;
 
   ThemeStyle style{ThemeStyle::RippleGlass};
   bool isLight{false};
@@ -32,16 +37,30 @@ struct Theme {
   Gdiplus::Color topShineColor{105, 116, 225, 255};
   Gdiplus::Color ambientGlowColor{42, 76, 210, 255};
 
-  Gdiplus::Color accentPrimary{255, 102, 218, 255};
+  Gdiplus::Color accentPrimary{255, 116, 220, 255};
   Gdiplus::Color accentSecondary{255, 76, 232, 192};
-  Gdiplus::Color accentGradStart{175, 56, 184, 242};
-  Gdiplus::Color accentGradEnd{155, 96, 102, 241};
-  Gdiplus::Color accentBorder{135, 196, 244, 255};
+  Gdiplus::Color accentGradStart{175, 57, 188, 241};
+  Gdiplus::Color accentGradEnd{155, 112, 80, 239};
+  Gdiplus::Color accentBorder{140, 210, 248, 255};
 
   Gdiplus::Color textPrimary{255, 246, 249, 255};
-  Gdiplus::Color textSecondary{235, 226, 234, 248};
-  Gdiplus::Color textMuted{175, 168, 182, 206};
+  Gdiplus::Color textSecondary{242, 228, 236, 250};
+  Gdiplus::Color textMuted{224, 178, 192, 214};
   Gdiplus::Color textAccent{255, 116, 224, 255};
+
+  // Semantic WCAG AA surface, border, status, and contrast tokens (v1.0)
+  Gdiplus::Color surfaceElevated{244, 30, 35, 54};
+  Gdiplus::Color surfaceCard{238, 26, 30, 46};
+  Gdiplus::Color surfaceHover{58, 116, 220, 255};
+  Gdiplus::Color surfaceActive{94, 116, 220, 255};
+  Gdiplus::Color surfaceInput{245, 18, 22, 34};
+  Gdiplus::Color borderSubtle{58, 255, 255, 255};
+  Gdiplus::Color borderStrong{148, 210, 244, 255};
+  Gdiplus::Color textOnAccent{255, 11, 18, 24};
+  Gdiplus::Color semanticSuccess{255, 52, 211, 153};
+  Gdiplus::Color semanticWarning{255, 251, 191, 36};
+  Gdiplus::Color semanticDanger{255, 248, 113, 113};
+  Gdiplus::Color loupeGridLine{64, 255, 255, 255};
 
   Gdiplus::Color tempToggleFill{118, 38, 198, 186};
   Gdiplus::Color tempToggleBorder{165, 90, 240, 216};
@@ -60,6 +79,11 @@ struct Theme {
   Gdiplus::Color selectionHandle{255, 244, 250, 255};
 
   COLORREF pinBorder{RGB(92, 118, 148)};
+
+  std::wstring_view LocalizedName() const;
+  std::wstring_view LocalizedShortName() const;
+  std::wstring_view LocalizedDescription() const;
+  std::wstring_view LocalizedReleaseEffect() const;
 };
 
 const Theme& GetTheme(std::wstring_view id);
@@ -67,13 +91,21 @@ const std::vector<Theme>& GetAvailableThemes();
 const Theme& CurrentTheme();
 void SetCurrentTheme(std::wstring_view id);
 
-// 把历史主题 id（如 graphite_mono、aurora_purple、pure_light 等）映射为当前精选主题 id。
-std::wstring ResolveThemeId(std::wstring_view id);
+bool IsWindowsLightTheme();
 
-// 返回列表中当前主题的下一个主题 id，用于托盘快速轮换。
+// Maps canonical IDs, system_auto, and all legacy v0.4/v0.5 IDs to one of the 11 themes.
+std::wstring ResolveThemeId(std::wstring_view id);
+std::wstring ResolveThemeId(std::wstring_view id, bool followSystem);
+
+// Cycles to the next theme ID in GetAvailableThemes().
 std::wstring NextThemeId(std::wstring_view id);
 
-// 按主题几何风格生成圆角或 45° 切角路径。
+// WCAG 2.1 contrast helpers (automatically alpha-composites translucent fg over opaque bg).
+double RelativeLuminance(Gdiplus::Color color);
+Gdiplus::Color AlphaCompositeOver(Gdiplus::Color fg, Gdiplus::Color bg);
+double ContrastRatio(Gdiplus::Color fg, Gdiplus::Color bg);
+
+// Creates a rounded or 45-degree chamfered theme panel path.
 std::unique_ptr<Gdiplus::GraphicsPath> CreateThemePath(
     const Gdiplus::RectF& rect, float radius, bool chamfered);
 

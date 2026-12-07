@@ -1,81 +1,218 @@
 #include "overlay.h"
 #include "glass_ui.h"
-#include "theme.h"
+#include "i18n.h"
+#include "recorder.h"
 #include "scroll_capture.h"
+#include "theme.h"
+
 #include <dwmapi.h>
+#include <cmath>
+#include <cstdio>
 
 namespace feather {
 namespace {
 
 constexpr wchar_t kOverlayClass[] = L"FeatherShot.CaptureOverlay";
-constexpr UINT kFinishFullscreenMessage = WM_APP + 81;
+constexpr wchar_t kCountdownClass[] = L"FeatherShot.DelayCountdown";
+constexpr UINT kFinishImmediateMsg = WM_APP + 81;
 constexpr UINT_PTR kReleaseTimerId = 71;
+constexpr UINT_PTR kStatusTimerId = 72;
+constexpr UINT_PTR kCaretTimerId = 73;
+constexpr UINT_PTR kCountdownTickTimerId = 74;
+constexpr UINT_PTR kCountdownFireTimerId = 75;
 
-constexpr float kBarWidth = 620.0f;
-constexpr float kBarHeight = 54.0f;
-constexpr int kButtonStartX = 94;
-constexpr int kButtonWidth = 56;
-constexpr int kButtonStep = 60;
-constexpr int kToggleLeft = 460;
-constexpr int kToggleRight = 608;
+// Top Floating Mode Bar: 674 x 52 logical px (#9/#12)
+constexpr float kBarWidth = 674.0f;
+constexpr float kBarHeight = 52.0f;
+constexpr float kLoupeW = 152.0f;
+constexpr float kLoupeH = 188.0f;
+constexpr float kDockH = 42.0f;
+constexpr float kPropPillH = 36.0f;
 
-struct ModeDefinition {
+struct ModeDef {
   CaptureMode mode;
   UiIcon icon;
-  const wchar_t* label;
+  StrId labelId;
+  wchar_t digit;
 };
 
-constexpr ModeDefinition kModes[] = {
-  {CaptureMode::Region, UiIcon::Region, L"区域"},
-  {CaptureMode::Window, UiIcon::Window, L"窗口"},
-  {CaptureMode::Fullscreen, UiIcon::Fullscreen, L"全屏"},
-  {CaptureMode::Scroll, UiIcon::Scroll, L"滚动"},
-  {CaptureMode::Pin, UiIcon::Pin, L"贴屏"},
-  {CaptureMode::Translate, UiIcon::Translate, L"翻译"},
+constexpr ModeDef kModeDefs[] = {
+  {CaptureMode::Region,     UiIcon::Region,     StrId::ModeRegion,     L'1'},
+  {CaptureMode::Window,     UiIcon::Window,     StrId::ModeWindow,     L'2'},
+  {CaptureMode::Fullscreen, UiIcon::Fullscreen, StrId::ModeFullscreen, L'3'},
+  {CaptureMode::Scroll,     UiIcon::Scroll,     StrId::ModeScroll,     L'4'},
+  {CaptureMode::Pin,        UiIcon::Pin,        StrId::ModePin,        L'5'},
+  {CaptureMode::Translate,  UiIcon::Translate,  StrId::ModeTranslate,  L'6'},
+  {CaptureMode::Ocr,        UiIcon::Ocr,        StrId::ModeOcr,        L'7'},
+  {CaptureMode::Record,     UiIcon::Record,     StrId::ModeRecord,     L'8'},
 };
 
-struct WindowAtContext { POINT point; HWND ignored; RECT result{}; bool found{}; };
+// 9 high-contrast annotation swatches (#9)
+constexpr COLORREF kSwatches[9] = {
+  RGB(255, 59, 48),   // Coral Red
+  RGB(255, 149, 0),   // Amber Orange
+  RGB(255, 204, 0),   // Vivid Yellow
+  RGB(52, 199, 89),   // Emerald Green
+  RGB(0, 199, 190),   // Cyan Teal
+  RGB(10, 132, 255),  // Electric Blue
+  RGB(175, 82, 222),  // Aurora Purple
+  RGB(255, 255, 255), // Crisp White
+  RGB(17, 24, 39)     // Deep Ink
+};
 
-BOOL CALLBACK FindWindowAt(HWND window, LPARAM raw) {
-  auto& context = *reinterpret_cast<WindowAtContext*>(raw);
-  if (window == context.ignored || !IsWindowVisible(window) || IsIconic(window)) return TRUE;
-  if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+constexpr float kStrokeWidths[4] = {2.0f, 4.0f, 7.0f, 12.0f};
+
+enum DockId : int {
+  DockSelect = 1,
+  DockPen,
+  DockHighlighter,
+  DockArrow,
+  DockLine,
+  DockShape,
+  DockText,
+  DockStep,
+  DockPrivacy,
+  DockEraser,
+  DockUndo,
+  DockRedo,
+  DockBeautify,
+  DockOcr,
+  DockPin,
+  DockSave,
+  DockCopy
+};
+
+enum PropId : int {
+  PropSwatchBase = 100,   // 100..108
+  PropEyedropper = 120,
+  PropStrokeBase = 130,   // 130..133
+  PropArrowSingle = 140,
+  PropArrowDouble = 141,
+  PropShapeRect = 150,
+  PropShapeRound = 151,
+  PropShapeEllipse = 152,
+  PropShapeFill = 153,
+  PropTextSize = 160,
+  PropTextBold = 161,
+  PropTextBackdrop = 162,
+  PropStepStyle = 170,
+  PropStepReset = 171,
+  PropPrivMosaic = 180,
+  PropPrivBlur = 181,
+  PropPrivRedact = 182,
+  PropPrivSpotlight = 183,
+  PropPrivStrength = 184,
+  PropAutoRedactPii = 185
+};
+
+enum PopoverId : int {
+  PopFreehand = 0,
+  PopEllipse,
+  PopDelay3,
+  PopDelay5,
+  PopDelay10,
+  PopRepeatLast,
+  PopPixelRuler,
+  PopPaletteHeader
+};
+
+Gdiplus::Color WithAlpha(Gdiplus::Color color, BYTE alpha) {
+  return Gdiplus::Color(alpha, color.GetR(), color.GetG(), color.GetB());
+}
+
+Gdiplus::Color FromColorRef(COLORREF c, BYTE alpha = 255) {
+  return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+void DrawTextPx(Gdiplus::Graphics& g, std::wstring_view text, const Gdiplus::RectF& box,
+                float pixelSize, Gdiplus::Color color,
+                Gdiplus::FontStyle style = Gdiplus::FontStyleRegular,
+                Gdiplus::StringAlignment align = Gdiplus::StringAlignmentCenter,
+                const wchar_t* fontFamily = nullptr) {
+  Gdiplus::Font font(fontFamily ? fontFamily : UiFontFamily(),
+                     pixelSize, style, Gdiplus::UnitPixel);
+  Gdiplus::StringFormat fmt;
+  fmt.SetAlignment(align);
+  fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+  fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+  fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+  std::wstring s(text);
+  Gdiplus::SolidBrush brush(color);
+  g.DrawString(s.c_str(), static_cast<INT>(s.size()), &font, box, &fmt, &brush);
+}
+
+bool GetAccurateWindowRect(HWND hwnd, RECT* out) {
+  if (!hwnd || !out) return false;
+  if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out, sizeof(RECT))) &&
+      IsUsefulRect(*out)) {
+    return true;
+  }
+  return GetWindowRect(hwnd, out) != FALSE && IsUsefulRect(*out);
+}
+
+struct WindowAtCtx {
+  POINT point{};
+  HWND ignored{};
+  HWND found{};
+  RECT rect{};
+};
+
+BOOL CALLBACK FindTopWindowAt(HWND hwnd, LPARAM raw) {
+  auto& ctx = *reinterpret_cast<WindowAtCtx*>(raw);
+  if (hwnd == ctx.ignored || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+  if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+  wchar_t cls[96]{};
+  GetClassNameW(hwnd, cls, _countof(cls));
+  if (std::wstring_view(cls).rfind(L"FeatherShot.", 0) == 0) return TRUE;
   DWORD cloaked = 0;
-  DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+  DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
   if (cloaked) return TRUE;
   RECT rect{};
-  if (GetWindowRect(window, &rect) && PtInRect(&rect, context.point)) {
-    context.result = rect;
-    context.found = true;
+  if (GetAccurateWindowRect(hwnd, &rect) && PtInRect(&rect, ctx.point)) {
+    ctx.found = hwnd;
+    ctx.rect = rect;
     return FALSE;
   }
   return TRUE;
 }
 
-RECT WindowRectBehind(POINT point, HWND ignored) {
-  WindowAtContext context{point, ignored};
-  EnumWindows(FindWindowAt, reinterpret_cast<LPARAM>(&context));
-  return context.result;
+bool RectsNearlyEqual(const RECT& a, const RECT& b) {
+  return std::abs(a.left - b.left) <= 2 && std::abs(a.top - b.top) <= 2 &&
+         std::abs(a.right - b.right) <= 2 && std::abs(a.bottom - b.bottom) <= 2;
 }
 
-void DrawTextPx(Gdiplus::Graphics& graphics, const wchar_t* value, const Gdiplus::RectF& box,
-                float pixelSize, Gdiplus::Color color,
-                Gdiplus::FontStyle style = Gdiplus::FontStyleRegular,
-                Gdiplus::StringAlignment alignment = Gdiplus::StringAlignmentCenter) {
-  Gdiplus::Font font(L"Microsoft YaHei UI", pixelSize, style, Gdiplus::UnitPixel);
-  Gdiplus::StringFormat format;
-  format.SetAlignment(alignment);
-  format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-  format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-  Gdiplus::SolidBrush brush(color);
-  graphics.DrawString(value, -1, &font, box, &format, &brush);
-}
-
-int ModeIndex(CaptureMode mode) {
-  for (int i = 0; i < static_cast<int>(std::size(kModes)); ++i) {
-    if (kModes[i].mode == mode) return i;
+void AppendUniqueRect(std::vector<RECT>& chain, const RECT& r, const RECT& desktopBounds) {
+  RECT clipped{};
+  if (!IntersectRect(&clipped, &r, &desktopBounds) || !IsUsefulRect(clipped)) return;
+  if (RectWidth(clipped) < 12 || RectHeight(clipped) < 12) return;
+  for (const auto& existing : chain) {
+    if (RectsNearlyEqual(existing, clipped)) return;
   }
-  return 0;
+  chain.push_back(clipped);
+}
+
+void CollectUiaHierarchyAt(IUIAutomation* uia, IUIAutomationTreeWalker* walker,
+                           IUIAutomationElement* parent, POINT pt,
+                           const RECT& desktopBounds, int depth,
+                           std::vector<RECT>& outDeepestFirst) {
+  if (!uia || !walker || !parent || depth > 7) return;
+  ComPtr<IUIAutomationElement> child;
+  if (FAILED(walker->GetFirstChildElement(parent, &child)) || !child) return;
+
+  int checked = 0;
+  while (child && checked < 48) {
+    ++checked;
+    RECT rc{};
+    if (SUCCEEDED(child->get_CurrentBoundingRectangle(&rc)) &&
+        IsUsefulRect(rc) && PtInRect(&rc, pt)) {
+      CollectUiaHierarchyAt(uia, walker, child.Get(), pt, desktopBounds, depth + 1, outDeepestFirst);
+      AppendUniqueRect(outDeepestFirst, rc, desktopBounds);
+      break;
+    }
+    ComPtr<IUIAutomationElement> next;
+    if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
+    child = std::move(next);
+  }
 }
 
 bool ActivateForCapture(HWND window, HWND source) {
@@ -97,10 +234,6 @@ bool ActivateForCapture(HWND window, HWND source) {
   return activated;
 }
 
-Gdiplus::Color WithAlpha(Gdiplus::Color color, BYTE alpha) {
-  return Gdiplus::Color(alpha, color.GetR(), color.GetG(), color.GetB());
-}
-
 float ReleaseDurationMs(ThemeStyle style) {
   switch (style) {
     case ThemeStyle::RippleGlass: return 255.0f;
@@ -111,7 +244,7 @@ float ReleaseDurationMs(ThemeStyle style) {
   return 240.0f;
 }
 
-void DrawCornerBrackets(Gdiplus::Graphics& graphics, const Gdiplus::RectF& r,
+void DrawCornerBrackets(Gdiplus::Graphics& g, const Gdiplus::RectF& r,
                         Gdiplus::Color color, float len, float thickness, float offset = 0.0f) {
   Gdiplus::Pen pen(color, thickness);
   pen.SetStartCap(Gdiplus::LineCapSquare);
@@ -119,19 +252,19 @@ void DrawCornerBrackets(Gdiplus::Graphics& graphics, const Gdiplus::RectF& r,
   const float l = r.X - offset, t = r.Y - offset;
   const float ri = r.GetRight() + offset, b = r.GetBottom() + offset;
   const float a = std::min(len, std::min(r.Width, r.Height) * 0.45f);
-  graphics.DrawLine(&pen, l, t + a, l, t);
-  graphics.DrawLine(&pen, l, t, l + a, t);
-  graphics.DrawLine(&pen, ri - a, t, ri, t);
-  graphics.DrawLine(&pen, ri, t, ri, t + a);
-  graphics.DrawLine(&pen, ri, b - a, ri, b);
-  graphics.DrawLine(&pen, ri, b, ri - a, b);
-  graphics.DrawLine(&pen, l + a, b, l, b);
-  graphics.DrawLine(&pen, l, b, l, b - a);
+  g.DrawLine(&pen, l, t + a, l, t);
+  g.DrawLine(&pen, l, t, l + a, t);
+  g.DrawLine(&pen, ri - a, t, ri, t);
+  g.DrawLine(&pen, ri, t, ri, t + a);
+  g.DrawLine(&pen, ri, b - a, ri, b);
+  g.DrawLine(&pen, ri, b, ri - a, b);
+  g.DrawLine(&pen, l + a, b, l, b);
+  g.DrawLine(&pen, l, b, l, b - a);
 }
 
-void DrawHandleNodes(Gdiplus::Graphics& graphics, const RECT& rect, float scale,
-                     const Theme& theme) {
-  const float r = 3.0f * scale;
+void DrawHandleNodes(Gdiplus::Graphics& g, const RECT& rect, float scale,
+                     const Theme& theme, bool prominent) {
+  const float r = (prominent ? 4.2f : 3.0f) * scale;
   const float l = static_cast<float>(rect.left), t = static_cast<float>(rect.top);
   const float ri = static_cast<float>(rect.right), b = static_cast<float>(rect.bottom);
   const float mx = (l + ri) * 0.5f, my = (t + b) * 0.5f;
@@ -139,14 +272,14 @@ void DrawHandleNodes(Gdiplus::Graphics& graphics, const RECT& rect, float scale,
     {l, t}, {mx, t}, {ri, t}, {ri, my}, {ri, b}, {mx, b}, {l, b}, {l, my}
   };
   Gdiplus::SolidBrush fill(theme.selectionHandle);
-  Gdiplus::Pen ring(theme.selectionBorder, std::max(1.0f, 1.2f * scale));
+  Gdiplus::Pen ring(theme.selectionBorder, std::max(1.2f, 1.5f * scale));
   for (const auto& p : pts) {
-    graphics.FillEllipse(&fill, p.X - r, p.Y - r, r * 2.0f, r * 2.0f);
-    graphics.DrawEllipse(&ring, p.X - r, p.Y - r, r * 2.0f, r * 2.0f);
+    g.FillEllipse(&fill, p.X - r, p.Y - r, r * 2.0f, r * 2.0f);
+    g.DrawEllipse(&ring, p.X - r, p.Y - r, r * 2.0f, r * 2.0f);
   }
 }
 
-void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
+void DrawReleaseEffect(Gdiplus::Graphics& g, const RECT& active,
                        float t, float scale, const Theme& theme) {
   const Gdiplus::RectF base(static_cast<float>(active.left), static_cast<float>(active.top),
                             static_cast<float>(RectWidth(active)), static_cast<float>(RectHeight(active)));
@@ -154,7 +287,7 @@ void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
     if (t < 0.48f) {
       const float flash = 1.0f - (t / 0.48f);
       Gdiplus::SolidBrush fill(WithAlpha(theme.selectionBorder, static_cast<BYTE>(64.0f * flash * flash)));
-      graphics.FillRectangle(&fill, base);
+      g.FillRectangle(&fill, base);
     }
     constexpr float kStarts[] = {0.0f, 0.14f, 0.28f};
     const float maxSpread = 68.0f * scale;
@@ -172,10 +305,10 @@ void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
       auto ringPath = CreateThemePath(ringRect, radius, false);
       Gdiplus::Pen glowPen(WithAlpha(baseColor, static_cast<BYTE>(alpha / 3)),
                            std::max(1.5f, (6.0f - 3.5f * ease) * scale));
-      graphics.DrawPath(&glowPen, ringPath.get());
+      g.DrawPath(&glowPen, ringPath.get());
       Gdiplus::Pen pen(WithAlpha(baseColor, alpha),
                        std::max(0.8f, (2.4f - 1.6f * ease) * scale));
-      graphics.DrawPath(&pen, ringPath.get());
+      g.DrawPath(&pen, ringPath.get());
     }
     return;
   }
@@ -184,11 +317,11 @@ void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
     if (t < 0.55f) {
       const float flash = 1.0f - (t / 0.55f);
       Gdiplus::SolidBrush shutter(Gdiplus::Color(static_cast<BYTE>(115.0f * flash * flash), 255, 255, 255));
-      graphics.FillRectangle(&shutter, base);
+      g.FillRectangle(&shutter, base);
     }
     const float snap = t < 0.25f ? (-4.5f * (t / 0.25f)) : (-4.5f + 18.0f * ((t - 0.25f) / 0.75f));
     const BYTE alpha = static_cast<BYTE>(std::clamp(245.0f * (1.0f - t), 0.0f, 255.0f));
-    DrawCornerBrackets(graphics, base, WithAlpha(theme.selectionBorder, alpha),
+    DrawCornerBrackets(g, base, WithAlpha(theme.selectionBorder, alpha),
                        16.0f * scale, std::max(1.5f, 2.4f * scale), snap * scale);
     return;
   }
@@ -199,10 +332,10 @@ void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
       const float scanAlpha = 1.0f - t / 0.85f;
       Gdiplus::Pen scanGlow(WithAlpha(theme.accentPrimary, static_cast<BYTE>(95.0f * scanAlpha)),
                             std::max(2.0f, 5.0f * scale));
-      graphics.DrawLine(&scanGlow, base.X, scanY, base.GetRight(), scanY);
+      g.DrawLine(&scanGlow, base.X, scanY, base.GetRight(), scanY);
       Gdiplus::Pen scanCore(WithAlpha(theme.selectionHandle, static_cast<BYTE>(220.0f * scanAlpha)),
                             std::max(1.0f, 1.5f * scale));
-      graphics.DrawLine(&scanCore, base.X, scanY, base.GetRight(), scanY);
+      g.DrawLine(&scanCore, base.X, scanY, base.GetRight(), scanY);
     }
     constexpr float kStarts[] = {0.0f, 0.18f};
     const float maxSpread = 74.0f * scale;
@@ -217,7 +350,7 @@ void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
       auto ringPath = CreateThemePath(ringRect, (10.0f + 14.0f * ease) * scale, true);
       Gdiplus::Pen pen(WithAlpha(i == 0 ? theme.selectionBorder : theme.accentSecondary, alpha),
                        std::max(1.0f, (2.2f - 1.2f * ease) * scale));
-      graphics.DrawPath(&pen, ringPath.get());
+      g.DrawPath(&pen, ringPath.get());
     }
     return;
   }
@@ -226,7 +359,7 @@ void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
   if (t < 0.5f) {
     const float flash = 1.0f - (t / 0.5f);
     Gdiplus::SolidBrush bloom(Gdiplus::Color(static_cast<BYTE>(78.0f * flash), 255, 255, 255));
-    graphics.FillRectangle(&bloom, base);
+    g.FillRectangle(&bloom, base);
   }
   constexpr float kStarts[] = {0.0f, 0.16f};
   const float maxSpread = 54.0f * scale;
@@ -241,16 +374,219 @@ void DrawReleaseEffect(Gdiplus::Graphics& graphics, const RECT& active,
     auto ringPath = CreateThemePath(ringRect, (8.0f + 14.0f * ease) * scale, false);
     Gdiplus::Pen pen(WithAlpha(theme.selectionBorder, alpha),
                      std::max(1.0f, (2.2f - 1.2f * ease) * scale));
-    graphics.DrawPath(&pen, ringPath.get());
+    g.DrawPath(&pen, ringPath.get());
   }
+}
+
+bool IsPrivacyTool(ToolKind t) {
+  return t == ToolKind::Mosaic || t == ToolKind::GaussianBlur ||
+         t == ToolKind::SolidRedact || t == ToolKind::Spotlight;
+}
+
+bool IsShapeTool(ToolKind t) {
+  return t == ToolKind::Rect || t == ToolKind::RoundRect || t == ToolKind::Ellipse;
+}
+
+bool IsArrowTool(ToolKind t) {
+  return t == ToolKind::Arrow || t == ToolKind::DoubleArrow;
+}
+
+bool IsTextTool(ToolKind t) {
+  return t == ToolKind::Text || t == ToolKind::Callout;
+}
+
+int ModeButtonIndexFor(CaptureMode mode) {
+  for (int i = 0; i < static_cast<int>(std::size(kModeDefs)); ++i) {
+    if (kModeDefs[i].mode == mode) return i;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Sleek 88x88 Circular Glass Delay Countdown HUD (WDA_EXCLUDEFROMCAPTURE)
+// ---------------------------------------------------------------------------
+
+struct DelayCountdownState {
+  HWND hwnd{};
+  int totalSeconds{3};
+  ULONGLONG startMs{0};
+  float scale{1.0f};
+  bool reducedMotion{false};
+  bool finishing{false};
+  std::function<void()> onComplete;
+  std::function<void()> onCancel;
+};
+
+HWND g_countdownHwnd = nullptr;
+
+void PaintCountdownHud(DelayCountdownState& st) {
+  if (!st.hwnd || !IsWindow(st.hwnd)) return;
+  RECT rc{};
+  GetWindowRect(st.hwnd, &rc);
+  const int w = RectWidth(rc), h = RectHeight(rc);
+  if (w <= 0 || h <= 0) return;
+
+  BITMAPINFO bi{};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HDC screen = GetDC(nullptr);
+  HDC mem = CreateCompatibleDC(screen);
+  HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  HGDIOBJ old = dib ? SelectObject(mem, dib) : nullptr;
+
+  if (dib && bits) {
+    std::memset(bits, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    {
+      Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+      Gdiplus::Graphics g(&canvas);
+      g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+      g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+      g.ScaleTransform(st.scale, st.scale);
+
+      const auto& theme = CurrentTheme();
+      const ULONGLONG elapsed = GetTickCount64() - st.startMs;
+      const float totalMs = static_cast<float>(st.totalSeconds) * 1000.0f;
+      const float remainMs = std::max(0.0f, totalMs - static_cast<float>(elapsed));
+      const int remainSec = std::max(1, static_cast<int>(std::ceil(remainMs / 1000.0f)));
+      const float frac = st.reducedMotion
+          ? static_cast<float>(remainSec) / static_cast<float>(st.totalSeconds)
+          : (remainMs / totalMs);
+
+      // Soft drop shadow
+      Gdiplus::SolidBrush shadow(Gdiplus::Color(70, 0, 0, 0));
+      g.FillEllipse(&shadow, 4.0f, 6.0f, 80.0f, 80.0f);
+
+      // Circular glass disc
+      Gdiplus::LinearGradientBrush disc(
+          Gdiplus::PointF(6.0f, 4.0f), Gdiplus::PointF(82.0f, 84.0f),
+          theme.bgGradientStart, theme.bgGradientEnd);
+      g.FillEllipse(&disc, 4.0f, 4.0f, 80.0f, 80.0f);
+
+      Gdiplus::Pen track(theme.borderSubtle, 4.5f);
+      g.DrawEllipse(&track, 10.0f, 10.0f, 68.0f, 68.0f);
+
+      // Animated progress arc
+      Gdiplus::Pen glowArc(WithAlpha(theme.accentPrimary, 72), 8.0f);
+      glowArc.SetStartCap(Gdiplus::LineCapRound);
+      glowArc.SetEndCap(Gdiplus::LineCapRound);
+      Gdiplus::Pen progArc(theme.accentPrimary, 4.5f);
+      progArc.SetStartCap(Gdiplus::LineCapRound);
+      progArc.SetEndCap(Gdiplus::LineCapRound);
+      const float sweep = std::clamp(frac, 0.0f, 1.0f) * 360.0f;
+      if (sweep > 1.0f) {
+        g.DrawArc(&glowArc, 10.0f, 10.0f, 68.0f, 68.0f, -90.0f, sweep);
+        g.DrawArc(&progArc, 10.0f, 10.0f, 68.0f, 68.0f, -90.0f, sweep);
+      }
+
+      wchar_t num[16]{};
+      swprintf_s(num, L"%d", remainSec);
+      DrawTextPx(g, num, Gdiplus::RectF(12.0f, 16.0f, 64.0f, 42.0f),
+                 30.0f, theme.textPrimary, Gdiplus::FontStyleBold,
+                 Gdiplus::StringAlignmentCenter, MonoFontFamily());
+      DrawTextPx(g, L"Esc", Gdiplus::RectF(12.0f, 58.0f, 64.0f, 16.0f),
+                 9.5f, theme.textMuted, Gdiplus::FontStyleRegular,
+                 Gdiplus::StringAlignmentCenter, MonoFontFamily());
+    }
+    SIZE sz{w, h};
+    POINT src{0, 0};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(st.hwnd, screen, nullptr, &sz, mem, &src, 0, &blend, ULW_ALPHA);
+  }
+  if (old) SelectObject(mem, old);
+  if (dib) DeleteObject(dib);
+  DeleteDC(mem);
+  ReleaseDC(nullptr, screen);
+}
+
+LRESULT CALLBACK CountdownWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<DelayCountdownState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  if (msg == WM_NCCREATE) {
+    st = static_cast<DelayCountdownState*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+    st->hwnd = hwnd;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+  }
+  if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
+
+  auto cancelNow = [&] {
+    if (st->finishing) return;
+    st->finishing = true;
+    KillTimer(hwnd, kCountdownTickTimerId);
+    KillTimer(hwnd, kCountdownFireTimerId);
+    auto cb = std::move(st->onCancel);
+    DestroyWindow(hwnd);
+    if (cb) cb();
+  };
+
+  switch (msg) {
+    case WM_TIMER:
+      if (wp == kCountdownTickTimerId && !st->finishing) {
+        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+          cancelNow();
+          return 0;
+        }
+        const ULONGLONG elapsed = GetTickCount64() - st->startMs;
+        const ULONGLONG totalMs = static_cast<ULONGLONG>(st->totalSeconds) * 1000ULL;
+        if (elapsed >= totalMs) {
+          st->finishing = true;
+          KillTimer(hwnd, kCountdownTickTimerId);
+          ShowWindow(hwnd, SW_HIDE);
+          // Hide 120ms pre-capture so DWM fully clears HUD before CaptureDesktop().
+          SetTimer(hwnd, kCountdownFireTimerId, 120, nullptr);
+        } else {
+          PaintCountdownHud(*st);
+        }
+      } else if (wp == kCountdownFireTimerId) {
+        KillTimer(hwnd, kCountdownFireTimerId);
+        auto cb = std::move(st->onComplete);
+        DestroyWindow(hwnd);
+        if (cb) cb();
+      }
+      return 0;
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE) cancelNow();
+      return 0;
+    case WM_RBUTTONDOWN:
+      cancelNow();
+      return 0;
+    case WM_NCDESTROY:
+      KillTimer(hwnd, kCountdownTickTimerId);
+      KillTimer(hwnd, kCountdownFireTimerId);
+      if (g_countdownHwnd == hwnd) g_countdownHwnd = nullptr;
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+      delete st;
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 }  // namespace
 
 HWND CaptureOverlay::activeWindow_ = nullptr;
 
-CaptureOverlay::CaptureOverlay(HINSTANCE instance, CaptureRequest request, OverlayCallback callback)
-    : instance_(instance), request_(request), callback_(std::move(callback)) {}
+CaptureOverlay::CaptureOverlay(HINSTANCE instance, CaptureRequest request,
+                               OverlayCallback callback, OverlayHooks hooks)
+    : instance_(instance),
+      request_(request),
+      callback_(std::move(callback)),
+      hooks_(std::move(hooks)),
+      recordFormat_(hooks_.defaultRecordFormat),
+      recordFps_(hooks_.defaultRecordFps) {
+  colorHistory_.LoadFrom(hooks_.colorHistory);
+  if (!request_.editStage && hooks_.defaultEditStage &&
+      request_.mode != CaptureMode::Scroll && request_.mode != CaptureMode::Record) {
+    request_.editStage = true;
+  }
+  if (request_.mode == CaptureMode::Freehand) {
+    request_.shape = CaptureShape::Freehand;
+  } else if (request_.mode == CaptureMode::Ellipse) {
+    request_.shape = CaptureShape::Ellipse;
+  }
+}
 
 CaptureOverlay::~CaptureOverlay() {
   if (background_) DeleteObject(background_);
@@ -259,24 +595,126 @@ CaptureOverlay::~CaptureOverlay() {
 
 bool CaptureOverlay::Start(HINSTANCE instance, CaptureRequest request,
                            std::optional<RECT> suggestedRect, OverlayCallback callback) {
-  auto* overlay = new CaptureOverlay(instance, request, std::move(callback));
-  if (!overlay->Create(suggestedRect)) { delete overlay; return false; }
+  return Start(instance, request, suggestedRect, std::move(callback), OverlayHooks{});
+}
+
+bool CaptureOverlay::Start(HINSTANCE instance, CaptureRequest request,
+                           std::optional<RECT> suggestedRect, OverlayCallback callback,
+                           OverlayHooks hooks) {
+  if (request.delaySeconds > 0) {
+    const int secs = request.delaySeconds;
+    request.delaySeconds = 0;
+    auto cbShared = std::make_shared<OverlayCallback>(std::move(callback));
+    auto hooksShared = std::make_shared<OverlayHooks>(std::move(hooks));
+    return ShowDelayCountdown(
+        instance, secs,
+        [instance, request, suggestedRect, cbShared, hooksShared]() mutable {
+          if (!CaptureOverlay::Start(instance, request, suggestedRect,
+                                     std::move(*cbShared), std::move(*hooksShared))) {
+            if (*cbShared) {
+              OverlayResult cancelled;
+              cancelled.action = FinishAction::Cancel;
+              (*cbShared)(std::move(cancelled));
+            }
+          }
+        },
+        [cbShared]() {
+          if (*cbShared) {
+            OverlayResult cancelled;
+            cancelled.action = FinishAction::Cancel;
+            (*cbShared)(std::move(cancelled));
+          }
+        },
+        hooksShared->reducedMotion || IsSystemReducedMotionEnabled());
+  }
+
+  auto* overlay = new CaptureOverlay(instance, request, std::move(callback), std::move(hooks));
+  if (!overlay->Create(suggestedRect)) {
+    delete overlay;
+    return false;
+  }
   return true;
 }
 
 bool CaptureOverlay::CancelActive() {
+  if (CancelDelayCountdown()) return true;
   if (!activeWindow_ || !IsWindow(activeWindow_)) return false;
   return PostMessageW(activeWindow_, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE;
 }
 
+bool CaptureOverlay::ShowDelayCountdown(HINSTANCE instance, int seconds,
+                                        std::function<void()> onComplete,
+                                        std::function<void()> onCancel,
+                                        bool reducedMotion) {
+  CancelDelayCountdown();
+  const int clamped = std::clamp(seconds, 1, 30);
+  HINSTANCE inst = instance ? instance : GetModuleHandleW(nullptr);
+
+  WNDCLASSEXW cls{sizeof(cls)};
+  cls.hInstance = inst;
+  cls.lpfnWndProc = CountdownWndProc;
+  cls.lpszClassName = kCountdownClass;
+  cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  RegisterClassExW(&cls);
+
+  POINT cursor{};
+  GetCursorPos(&cursor);
+  HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  GetMonitorInfoW(mon, &mi);
+  const float scale = static_cast<float>(EffectiveMonitorDpi(mon)) / 96.0f;
+  const int size = static_cast<int>(std::lround(88.0f * scale));
+  const int x = (mi.rcWork.left + mi.rcWork.right - size) / 2;
+  const int y = mi.rcWork.top + static_cast<int>(std::lround(72.0f * scale));
+
+  auto* st = new DelayCountdownState;
+  st->totalSeconds = clamped;
+  st->startMs = GetTickCount64();
+  st->scale = scale;
+  st->reducedMotion = reducedMotion;
+  st->onComplete = std::move(onComplete);
+  st->onCancel = std::move(onCancel);
+
+  HWND hwnd = CreateWindowExW(
+      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+      kCountdownClass, kAppName, WS_POPUP,
+      x, y, size, size, nullptr, nullptr, inst, st);
+  if (!hwnd) {
+    delete st;
+    return false;
+  }
+  g_countdownHwnd = hwnd;
+  SetWindowExcludeFromCapture(hwnd, true);
+  ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+  PaintCountdownHud(*st);
+  SetTimer(hwnd, kCountdownTickTimerId, reducedMotion ? 100 : 16, nullptr);
+  return true;
+}
+
+bool CaptureOverlay::CancelDelayCountdown() {
+  if (!g_countdownHwnd || !IsWindow(g_countdownHwnd)) return false;
+  PostMessageW(g_countdownHwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+  return true;
+}
+
+bool CaptureOverlay::ReducedMotion() const {
+  return hooks_.reducedMotion || IsSystemReducedMotionEnabled();
+}
+
 bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
-  desktop_ = CaptureDesktop();
+  desktop_ = CaptureDesktop(hooks_.showCursor);
   if (desktop_.image.empty()) return false;
   background_ = CreateBitmap(desktop_.image);
   HDC screen = GetDC(nullptr);
   backBuffer_ = CreateCompatibleBitmap(screen, desktop_.image.width, desktop_.image.height);
   ReleaseDC(nullptr, screen);
   if (!background_ || !backBuffer_) return false;
+
+  if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&uia_)))) {
+    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(&uia_));
+  }
 
   WNDCLASSEXW cls{sizeof(cls)};
   cls.hInstance = instance_;
@@ -286,8 +724,9 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
   cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
   RegisterClassExW(&cls);
 
-  window_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kOverlayClass, kAppName,
-      WS_POPUP, desktop_.bounds.left, desktop_.bounds.top,
+  window_ = CreateWindowExW(
+      WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kOverlayClass, kAppName, WS_POPUP,
+      desktop_.bounds.left, desktop_.bounds.top,
       RectWidth(desktop_.bounds), RectHeight(desktop_.bounds),
       nullptr, nullptr, instance_, this);
   if (!window_) return false;
@@ -299,6 +738,22 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
   cursorClient_ = POINT{cursor.x - desktop_.bounds.left, cursor.y - desktop_.bounds.top};
   hasCursor_ = true;
 
+  // Repeat-last direct capture
+  if (request_.repeatRect && IsUsefulRect(*request_.repeatRect)) {
+    RECT clipped{};
+    if (IntersectRect(&clipped, &*request_.repeatRect, &desktop_.bounds) && IsUsefulRect(clipped)) {
+      selection_ = clipped;
+      ShowWindow(window_, SW_SHOW);
+      ActivateForCapture(window_, request_.activationSource);
+      if (request_.editStage) {
+        EnterEditStage();
+      } else {
+        PostMessageW(window_, kFinishImmediateMsg, 0, 0);
+      }
+      return true;
+    }
+  }
+
   if (suggestedRect && IsUsefulRect(*suggestedRect)) {
     RECT clipped{};
     if (IntersectRect(&clipped, &*suggestedRect, &desktop_.bounds) && IsUsefulRect(clipped)) {
@@ -307,14 +762,23 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
     }
   }
   if (request_.mode == CaptureMode::Fullscreen) selection_ = desktop_.bounds;
+
   ShowWindow(window_, SW_SHOW);
   ActivateForCapture(window_, request_.activationSource);
   SetCapture(window_);
   SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+  prevLoupeRect_ = ComputeLoupeRect();
   InvalidateRect(window_, nullptr, FALSE);
+
   if ((request_.mode == CaptureMode::Fullscreen || request_.mode == CaptureMode::Window) &&
       IsUsefulRect(selection_)) {
-    PostMessageW(window_, kFinishFullscreenMessage, 0, 0);
+    if (request_.editStage) {
+      EnterEditStage();
+    } else {
+      PostMessageW(window_, kFinishImmediateMsg, 0, 0);
+    }
+  } else {
+    UpdateHover(cursor, true);
   }
   return true;
 }
@@ -328,27 +792,336 @@ POINT CaptureOverlay::ToScreenPoint(POINT client) const {
   return POINT{client.x + desktop_.bounds.left, client.y + desktop_.bounds.top};
 }
 
+POINT CaptureOverlay::ScreenToImagePoint(POINT screen) const {
+  return POINT{screen.x - selection_.left, screen.y - selection_.top};
+}
+
+void CaptureOverlay::InvalidateClientRect(const RECT& r, int inflatePx) {
+  if (!window_ || IsRectEmpty(&r)) return;
+  RECT dirty = r;
+  const int pad = static_cast<int>(std::ceil(inflatePx * uiScale_));
+  InflateRect(&dirty, pad, pad);
+  RECT bounds{0, 0, RectWidth(desktop_.bounds), RectHeight(desktop_.bounds)};
+  RECT clipped{};
+  if (IntersectRect(&clipped, &dirty, &bounds)) {
+    InvalidateRect(window_, &clipped, FALSE);
+  }
+}
+
+void CaptureOverlay::InvalidateCrosshair(POINT oldPt, POINT newPt) {
+  const int fullW = RectWidth(desktop_.bounds);
+  const int fullH = RectHeight(desktop_.bounds);
+  InvalidateClientRect(RECT{0, oldPt.y - 2, fullW, oldPt.y + 3}, 1);
+  InvalidateClientRect(RECT{oldPt.x - 2, 0, oldPt.x + 3, fullH}, 1);
+  InvalidateClientRect(RECT{0, newPt.y - 2, fullW, newPt.y + 3}, 1);
+  InvalidateClientRect(RECT{newPt.x - 2, 0, newPt.x + 3, fullH}, 1);
+}
+
+RECT CaptureOverlay::ComputeLoupeRect() const {
+  if (!hasCursor_ || !showLoupe_ || stage_ == Stage::Editing || stage_ == Stage::Releasing) {
+    return RECT{};
+  }
+  const int lw = static_cast<int>(std::lround(kLoupeW * uiScale_));
+  const int lh = static_cast<int>(std::lround(kLoupeH * uiScale_));
+  const int off = static_cast<int>(std::lround(18.0f * uiScale_));
+
+  const POINT screenPt = ToScreenPoint(cursorClient_);
+  HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  GetMonitorInfoW(mon, &mi);
+  const RECT monClient = ToClientRect(mi.rcMonitor);
+
+  int x = cursorClient_.x + off;
+  int y = cursorClient_.y + off;
+  if (x + lw > monClient.right - 8) x = cursorClient_.x - off - lw;
+  if (y + lh > monClient.bottom - 8) y = cursorClient_.y - off - lh;
+  x = std::clamp(x, static_cast<int>(monClient.left + 4),
+                 std::max(static_cast<int>(monClient.left + 4), static_cast<int>(monClient.right - lw - 4)));
+  y = std::clamp(y, static_cast<int>(monClient.top + 4),
+                 std::max(static_cast<int>(monClient.top + 4), static_cast<int>(monClient.bottom - lh - 4)));
+  return RECT{x, y, x + lw, y + lh};
+}
+
+RECT CaptureOverlay::ComputeRulerDirtyRect(const PixelEdgeMeasurement& m) const {
+  if (!m.valid) return RECT{};
+  const int pad = static_cast<int>(std::ceil(36.0f * uiScale_));
+  return RECT{std::min(m.leftX, m.originX) - pad,
+              std::min(m.topY, m.originY) - pad,
+              std::max(m.rightX, m.originX) + pad,
+              std::max(m.bottomY, m.originY) + pad};
+}
+
+RECT CaptureOverlay::ComputeSelectionDirtyRect(const RECT& screenRect) const {
+  if (!IsUsefulRect(screenRect)) return RECT{};
+  RECT c = ToClientRect(screenRect);
+  const int topPad = static_cast<int>(std::ceil(40.0f * uiScale_));
+  const int sidePad = static_cast<int>(std::ceil(18.0f * uiScale_));
+  return RECT{c.left - sidePad, c.top - topPad, c.right + sidePad, c.bottom + sidePad};
+}
+
 void CaptureOverlay::BuildModeBar() {
   POINT cursor{};
   GetCursorPos(&cursor);
+  HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
   MONITORINFO monitor{sizeof(monitor)};
-  GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor);
-  uiScale_ = static_cast<float>(EffectiveMonitorDpi(
-      MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))) / 96.0f;
+  GetMonitorInfoW(mon, &monitor);
+  activeMonitorClient_ = ToClientRect(monitor.rcWork);
+  uiScale_ = static_cast<float>(EffectiveMonitorDpi(mon)) / 96.0f;
   uiScale_ = std::min(uiScale_, static_cast<float>(RectWidth(monitor.rcWork) - 24) / kBarWidth);
-  const auto px = [this](int value) { return static_cast<int>(std::round(value * uiScale_)); };
-  const int width = px(static_cast<int>(kBarWidth)), height = px(static_cast<int>(kBarHeight));
+
+  const auto px = [this](float v) { return static_cast<int>(std::lround(v * uiScale_)); };
+  const int width = px(kBarWidth), height = px(kBarHeight);
   const int monitorCenter = (monitor.rcMonitor.left + monitor.rcMonitor.right) / 2;
   const int x = monitorCenter - desktop_.bounds.left - width / 2;
-  const int y = monitor.rcWork.top - desktop_.bounds.top + px(14);
+  const int y = monitor.rcWork.top - desktop_.bounds.top + px(14.0f);
   modeBar_ = RECT{x, y, x + width, y + height};
+
+  // 8 mode buttons: x = 76..482 (each 49px wide, 2px gap -> step 51px)
   modeButtons_.clear();
-  int buttonX = x + px(kButtonStartX);
-  for (size_t i = 0; i < std::size(kModes); ++i) {
-    modeButtons_.push_back(RECT{buttonX, y + px(7), buttonX + px(kButtonWidth), y + px(47)});
-    buttonX += px(kButtonStep);
+  for (int i = 0; i < static_cast<int>(std::size(kModeDefs)); ++i) {
+    const float bx = 76.0f + i * 50.5f;
+    modeButtons_.push_back(RECT{x + px(bx), y + px(6.0f), x + px(bx + 48.5f), y + px(46.0f)});
   }
-  copyToggle_ = RECT{x + px(kToggleLeft), y + px(8), x + px(kToggleRight), y + px(46)};
+
+  moreButton_ = RECT{x + px(484.0f), y + px(8.0f), x + px(514.0f), y + px(44.0f)};
+  editToggle_ = RECT{x + px(524.0f), y + px(7.0f), x + px(592.0f), y + px(45.0f)};
+  copyToggle_ = RECT{x + px(596.0f), y + px(7.0f), x + px(666.0f), y + px(45.0f)};
+
+  // Record format quick pill (shown beneath Mode Bar when mode == Record)
+  const int recW = px(208.0f), recH = px(30.0f);
+  const int rx = x + (width - recW) / 2;
+  const int ry = y + height + px(8.0f);
+  recordPill_ = RECT{rx, ry, rx + recW, ry + recH};
+  recordGifBtn_ = RECT{rx + px(6.0f), ry + px(4.0f), rx + px(62.0f), ry + recH - px(4.0f)};
+  recordMp4Btn_ = RECT{rx + px(66.0f), ry + px(4.0f), rx + px(124.0f), ry + recH - px(4.0f)};
+  recordFpsBtn_ = RECT{rx + px(132.0f), ry + px(4.0f), rx + recW - px(6.0f), ry + recH - px(4.0f)};
+
+  // Contextual bottom hint pill
+  const int hintW = px(500.0f), hintH = px(24.0f);
+  const int hx = x + (width - hintW) / 2;
+  const int hy = y + height + px(request_.mode == CaptureMode::Record ? 44.0f : 8.0f);
+  hintPill_ = RECT{hx, hy, hx + hintW, hy + hintH};
+
+  BuildToolsPopover();
+}
+
+void CaptureOverlay::BuildToolsPopover() {
+  const auto px = [this](float v) { return static_cast<int>(std::lround(v * uiScale_)); };
+  const int pw = px(216.0f);
+  const int rowH = px(30.0f);
+  const int swatchAreaH = colorHistory_.Empty() ? px(26.0f) : px(54.0f);
+  const int ph = px(12.0f) + rowH * 7 + px(12.0f) + swatchAreaH;
+  int x = moreButton_.left - pw / 2 + RectWidth(moreButton_) / 2;
+  x = std::clamp(x, static_cast<int>(activeMonitorClient_.left + 8),
+                 std::max(static_cast<int>(activeMonitorClient_.left + 8),
+                          static_cast<int>(activeMonitorClient_.right - pw - 8)));
+  const int y = modeBar_.bottom + px(6.0f);
+  toolsPopover_ = RECT{x, y, x + pw, y + ph};
+
+  popoverItemRects_.clear();
+  int cy = y + px(6.0f);
+  for (int i = 0; i < 7; ++i) {
+    if (i == 2 || i == 6) cy += px(6.0f);
+    popoverItemRects_.push_back(RECT{x + px(6.0f), cy, x + pw - px(6.0f), cy + rowH});
+    cy += rowH;
+  }
+
+  popoverSwatchRects_.clear();
+  const int sy = cy + px(22.0f);
+  const int swSize = px(18.0f);
+  const int swGap = px(5.0f);
+  const int perRow = 8;
+  for (size_t i = 0; i < colorHistory_.Size(); ++i) {
+    const int col = static_cast<int>(i % perRow);
+    const int row = static_cast<int>(i / perRow);
+    const int sx = x + px(12.0f) + col * (swSize + swGap);
+    const int syRow = sy + row * (swSize + swGap);
+    popoverSwatchRects_.push_back(RECT{sx, syRow, sx + swSize, syRow + swSize});
+  }
+}
+
+void CaptureOverlay::BuildEditDock() {
+  const auto px = [this](float v) { return static_cast<int>(std::lround(v * uiScale_)); };
+  dockItems_.clear();
+
+  struct Spec { int id; UiIcon icon; bool action; bool primary; bool sep; int width; };
+  const Spec specs[] = {
+    {DockSelect,      UiIcon::Select,      false, false, false, 30},
+    {DockPen,         UiIcon::Pen,         false, false, false, 30},
+    {DockHighlighter, UiIcon::Highlighter, false, false, false, 30},
+    {DockArrow,       UiIcon::Arrow,       false, false, false, 30},
+    {DockLine,        UiIcon::Line,        false, false, false, 30},
+    {DockShape,       UiIcon::ShapeRect,   false, false, false, 30},
+    {DockText,        UiIcon::Text,        false, false, false, 30},
+    {DockStep,        UiIcon::StepBadge,   false, false, false, 30},
+    {DockPrivacy,     UiIcon::Mosaic,      false, false, false, 30},
+    {DockEraser,      UiIcon::Eraser,      false, false, false, 30},
+    {DockUndo,        UiIcon::Undo,        true,  false, true,  28},
+    {DockRedo,        UiIcon::Redo,        true,  false, false, 28},
+    {DockBeautify,    UiIcon::Beautify,    true,  false, true,  30},
+    {DockOcr,         UiIcon::Ocr,         true,  false, false, 30},
+    {DockPin,         UiIcon::Pin,         true,  false, false, 30},
+    {DockSave,        UiIcon::Save,        true,  false, false, 30},
+    {DockCopy,        UiIcon::Copy,        true,  true,  true,  64},
+  };
+
+  const int gripW = px(16.0f);
+  int totalW = gripW + px(12.0f);
+  for (const auto& sp : specs) {
+    if (sp.sep) totalW += px(9.0f);
+    totalW += px(static_cast<float>(sp.width)) + px(2.0f);
+  }
+  const int dockH = px(kDockH);
+  const RECT selClient = ToClientRect(selection_);
+
+  int dx = selClient.right - totalW;
+  int dy = selClient.bottom + px(10.0f);
+  if (dockCustomPos_) {
+    dx = dockOffset_.x;
+    dy = dockOffset_.y;
+  } else {
+    const POINT center{(selection_.left + selection_.right) / 2,
+                       (selection_.top + selection_.bottom) / 2};
+    HMONITOR mon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    const RECT monWork = ToClientRect(mi.rcWork);
+    if (dy + dockH + px(kPropPillH + 14.0f) > monWork.bottom) {
+      dy = selClient.top - dockH - px(10.0f);
+      if (dy < monWork.top + px(68.0f)) {
+        dy = selClient.bottom - dockH - px(10.0f);
+      }
+    }
+    dx = std::clamp(dx, static_cast<int>(monWork.left + 8),
+                    std::max(static_cast<int>(monWork.left + 8),
+                             static_cast<int>(monWork.right - totalW - 8)));
+    dy = std::clamp(dy, static_cast<int>(monWork.top + 8),
+                    std::max(static_cast<int>(monWork.top + 8),
+                             static_cast<int>(monWork.bottom - dockH - 8)));
+  }
+
+  dockRect_ = RECT{dx, dy, dx + totalW, dy + dockH};
+  dockGripRect_ = RECT{dx + px(4.0f), dy + px(6.0f), dx + gripW, dy + dockH - px(6.0f)};
+
+  int cx = dx + gripW + px(4.0f);
+  for (const auto& sp : specs) {
+    if (sp.sep) cx += px(9.0f);
+    const int bw = px(static_cast<float>(sp.width));
+    DockItem item;
+    item.id = sp.id;
+    item.icon = sp.icon;
+    item.isAction = sp.action;
+    item.isPrimary = sp.primary;
+    item.separatorBefore = sp.sep;
+    item.rect = RECT{cx, dy + px(5.0f), cx + bw, dy + dockH - px(5.0f)};
+    dockItems_.push_back(item);
+    cx += bw + px(2.0f);
+  }
+
+  BuildPropertyPill();
+}
+
+void CaptureOverlay::BuildPropertyPill() {
+  propControls_.clear();
+  propPillRect_ = {};
+  if (stage_ != Stage::Editing || activeTool_ == ToolKind::Select || activeTool_ == ToolKind::Eraser) {
+    return;
+  }
+
+  const auto px = [this](float v) { return static_cast<int>(std::lround(v * uiScale_)); };
+  const int pillH = px(kPropPillH);
+  int cx = px(10.0f);
+
+  // 9 Swatches + Eyedropper (shown for all drawing tools except pure privacy filters)
+  if (!IsPrivacyTool(activeTool_)) {
+    for (int i = 0; i < 9; ++i) {
+      PropControl pc;
+      pc.id = PropSwatchBase + i;
+      pc.isSwatch = true;
+      pc.swatch = kSwatches[i];
+      pc.active = (style_.color == kSwatches[i]);
+      pc.rect = RECT{cx, px(8.0f), cx + px(20.0f), px(28.0f)};
+      propControls_.push_back(pc);
+      cx += px(22.0f);
+    }
+    PropControl eye;
+    eye.id = PropEyedropper;
+    eye.label = L"EYE";
+    eye.active = eyedropperActive_;
+    eye.rect = RECT{cx + px(2.0f), px(6.0f), cx + px(26.0f), px(30.0f)};
+    propControls_.push_back(eye);
+    cx += px(34.0f);
+  }
+
+  // Tool-specific controls
+  if (activeTool_ == ToolKind::Pen || activeTool_ == ToolKind::Highlighter ||
+      IsArrowTool(activeTool_) || activeTool_ == ToolKind::Line || IsShapeTool(activeTool_)) {
+    for (int i = 0; i < 4; ++i) {
+      PropControl dot;
+      dot.id = PropStrokeBase + i;
+      dot.strokeDotSize = static_cast<int>(kStrokeWidths[i]);
+      dot.active = (std::abs(style_.strokeWidth - kStrokeWidths[i]) < 0.6f);
+      dot.rect = RECT{cx, px(6.0f), cx + px(24.0f), px(30.0f)};
+      propControls_.push_back(dot);
+      cx += px(26.0f);
+    }
+    cx += px(6.0f);
+  }
+
+  auto addChip = [&](int id, std::wstring_view label, int logicalW, bool active) {
+    PropControl chip;
+    chip.id = id;
+    chip.label = std::wstring(label);
+    chip.active = active;
+    chip.rect = RECT{cx, px(6.0f), cx + px(static_cast<float>(logicalW)), px(30.0f)};
+    propControls_.push_back(std::move(chip));
+    cx += px(static_cast<float>(logicalW) + 4.0f);
+  };
+
+  if (IsArrowTool(activeTool_)) {
+    addChip(PropArrowSingle, TrDual(L"1-Way", L"单向"), 44, activeTool_ == ToolKind::Arrow);
+    addChip(PropArrowDouble, TrDual(L"2-Way", L"双向"), 44, activeTool_ == ToolKind::DoubleArrow);
+  } else if (IsShapeTool(activeTool_)) {
+    addChip(PropShapeRect, TrDual(L"Rect", L"矩形"), 40, activeTool_ == ToolKind::Rect);
+    addChip(PropShapeRound, TrDual(L"Round", L"圆角"), 44, activeTool_ == ToolKind::RoundRect);
+    addChip(PropShapeEllipse, TrDual(L"Oval", L"椭圆"), 40, activeTool_ == ToolKind::Ellipse);
+    addChip(PropShapeFill, style_.filled ? TrDual(L"Fill", L"填充") : TrDual(L"Line", L"描边"), 42, style_.filled);
+  } else if (IsTextTool(activeTool_)) {
+    wchar_t szLbl[16]{};
+    swprintf_s(szLbl, L"%dpx", static_cast<int>(std::lround(style_.fontSize)));
+    addChip(PropTextSize, szLbl, 42, false);
+    addChip(PropTextBold, L"B", 26, style_.bold);
+    const wchar_t* bdLabel = style_.textBackdrop == TextBackdropStyle::None ? L"Plain"
+        : (style_.textBackdrop == TextBackdropStyle::Halo ? L"Halo"
+           : (style_.textBackdrop == TextBackdropStyle::Pill ? L"Pill" : L"Bubble"));
+    addChip(PropTextBackdrop, bdLabel, 48, style_.textBackdrop != TextBackdropStyle::None);
+  } else if (activeTool_ == ToolKind::StepBadge) {
+    addChip(PropStepStyle, style_.stepStyle == StepSequenceStyle::Numeric ? L"1·2·3" : L"A·B·C", 46, true);
+    addChip(PropStepReset, TrDual(L"Reset", L"重置"), 44, false);
+  } else if (IsPrivacyTool(activeTool_)) {
+    addChip(PropPrivMosaic, TrDual(L"Mosaic", L"马赛克"), 52, activeTool_ == ToolKind::Mosaic);
+    addChip(PropPrivBlur, TrDual(L"Blur", L"模糊"), 42, activeTool_ == ToolKind::GaussianBlur);
+    addChip(PropPrivRedact, TrDual(L"Redact", L"涂黑"), 50, activeTool_ == ToolKind::SolidRedact);
+    addChip(PropPrivSpotlight, TrDual(L"Spot", L"聚光"), 44, activeTool_ == ToolKind::Spotlight);
+    const wchar_t* strLbl = style_.privacyStrength <= 8 ? L"S" : (style_.privacyStrength <= 14 ? L"M" : L"L");
+    addChip(PropPrivStrength, strLbl, 28, false);
+    addChip(PropAutoRedactPii, std::wstring(Tr(StrId::ToolAutoRedactPii)), 104, false);
+  }
+
+  const int totalW = cx + px(8.0f);
+  int pxLeft = dockRect_.left;
+  int pxTop = dockRect_.bottom + px(6.0f);
+  if (pxTop + pillH > activeMonitorClient_.bottom - 8) {
+    pxTop = dockRect_.top - pillH - px(6.0f);
+  }
+  pxLeft = std::clamp(pxLeft, static_cast<int>(activeMonitorClient_.left + 8),
+                      std::max(static_cast<int>(activeMonitorClient_.left + 8),
+                               static_cast<int>(activeMonitorClient_.right - totalW - 8)));
+  propPillRect_ = RECT{pxLeft, pxTop, pxLeft + totalW, pxTop + pillH};
+
+  for (auto& pc : propControls_) {
+    OffsetRect(&pc.rect, pxLeft, pxTop);
+  }
 }
 
 int CaptureOverlay::HitModeButton(POINT client) const {
@@ -358,75 +1131,330 @@ int CaptureOverlay::HitModeButton(POINT client) const {
   return -1;
 }
 
-bool CaptureOverlay::HitCopyToggle(POINT client) const {
-  return PtInRect(&copyToggle_, client) != FALSE;
+bool CaptureOverlay::HitMoreButton(POINT client) const { return PtInRect(&moreButton_, client) != FALSE; }
+bool CaptureOverlay::HitEditToggle(POINT client) const { return PtInRect(&editToggle_, client) != FALSE; }
+bool CaptureOverlay::HitCopyToggle(POINT client) const { return PtInRect(&copyToggle_, client) != FALSE; }
+bool CaptureOverlay::HitModeBar(POINT client) const { return PtInRect(&modeBar_, client) != FALSE; }
+
+int CaptureOverlay::HitRecordPill(POINT client) const {
+  if (request_.mode != CaptureMode::Record || stage_ != Stage::Aiming) return 0;
+  if (PtInRect(&recordGifBtn_, client)) return 1;
+  if (PtInRect(&recordMp4Btn_, client)) return 2;
+  if (PtInRect(&recordFpsBtn_, client)) return 3;
+  return 0;
 }
 
-bool CaptureOverlay::HitModeBar(POINT client) const {
-  return PtInRect(&modeBar_, client) != FALSE;
+int CaptureOverlay::HitToolsPopover(POINT client) const {
+  if (!toolsPopoverOpen_) return -1;
+  for (int i = 0; i < static_cast<int>(popoverItemRects_.size()); ++i) {
+    if (PtInRect(&popoverItemRects_[i], client)) return i;
+  }
+  return -1;
+}
+
+int CaptureOverlay::HitPopoverSwatch(POINT client) const {
+  if (!toolsPopoverOpen_) return -1;
+  for (int i = 0; i < static_cast<int>(popoverSwatchRects_.size()); ++i) {
+    if (PtInRect(&popoverSwatchRects_[i], client)) return i;
+  }
+  return -1;
+}
+
+int CaptureOverlay::HitDockButton(POINT client) const {
+  if (stage_ != Stage::Editing) return -1;
+  for (int i = 0; i < static_cast<int>(dockItems_.size()); ++i) {
+    if (PtInRect(&dockItems_[i].rect, client)) return i;
+  }
+  return -1;
+}
+
+bool CaptureOverlay::HitDockGrip(POINT client) const {
+  return stage_ == Stage::Editing && PtInRect(&dockGripRect_, client) != FALSE;
+}
+
+int CaptureOverlay::HitPropControl(POINT client) const {
+  if (stage_ != Stage::Editing || IsRectEmpty(&propPillRect_)) return -1;
+  for (int i = 0; i < static_cast<int>(propControls_.size()); ++i) {
+    if (PtInRect(&propControls_[i].rect, client)) return i;
+  }
+  return -1;
+}
+
+int CaptureOverlay::HitSelectionHandle(POINT client) const {
+  if (stage_ != Stage::Editing || !IsUsefulRect(selection_)) return -1;
+  const RECT r = ToClientRect(selection_);
+  const int mx = (r.left + r.right) / 2;
+  const int my = (r.top + r.bottom) / 2;
+  const POINT pts[8] = {
+    {r.left, r.top}, {mx, r.top}, {r.right, r.top}, {r.right, my},
+    {r.right, r.bottom}, {mx, r.bottom}, {r.left, r.bottom}, {r.left, my}
+  };
+  const int tol = static_cast<int>(std::lround(9.0f * uiScale_));
+  for (int i = 0; i < 8; ++i) {
+    if (std::abs(client.x - pts[i].x) <= tol && std::abs(client.y - pts[i].y) <= tol) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 void CaptureOverlay::ToggleTemporary() {
   request_.temporary = !request_.temporary;
-  InvalidateRect(window_, &modeBar_, FALSE);
+  InvalidateClientRect(modeBar_, 4);
+}
+
+void CaptureOverlay::ToggleEditStage() {
+  request_.editStage = !request_.editStage;
+  InvalidateClientRect(modeBar_, 4);
+  InvalidateClientRect(hintPill_, 4);
 }
 
 void CaptureOverlay::SelectMode(CaptureMode mode) {
   request_.mode = mode;
+  if (mode == CaptureMode::Freehand) request_.shape = CaptureShape::Freehand;
+  else if (mode == CaptureMode::Ellipse) request_.shape = CaptureShape::Ellipse;
+  else request_.shape = CaptureShape::Rectangle;
+
+  toolsPopoverOpen_ = false;
   selection_ = {};
   hover_ = {};
+  lassoPoints_.clear();
+  snapChain_.clear();
+  snapDepth_ = 0;
   hotModeButton_ = -1;
+  BuildModeBar();
+
   if (mode == CaptureMode::Fullscreen) {
     selection_ = desktop_.bounds;
-    PostMessageW(window_, kFinishFullscreenMessage, 0, 0);
+    if (request_.editStage) {
+      EnterEditStage();
+    } else {
+      PostMessageW(window_, kFinishImmediateMsg, 0, 0);
+    }
     return;
   }
   POINT cursor{};
   GetCursorPos(&cursor);
-  UpdateHover(cursor);
+  UpdateHover(cursor, true);
   InvalidateRect(window_, nullptr, FALSE);
 }
 
-void CaptureOverlay::UpdateHover(POINT screen) {
-  if (dragging_ || animatingRelease_) return;
-  if (request_.mode != CaptureMode::Scroll && request_.mode != CaptureMode::Window) return;
+void CaptureOverlay::UpdateHover(POINT screen, bool force) {
+  if (stage_ != Stage::Aiming || toolsPopoverOpen_) return;
   const ULONGLONG now = GetTickCount64();
-  if (now - lastHoverScan_ < 75) return;
+  if (!force && now - lastHoverScan_ < 75) return;
+  if (!force && std::abs(screen.x - lastSnapCursor_.x) < 3 &&
+      std::abs(screen.y - lastSnapCursor_.y) < 3) {
+    return;
+  }
   lastHoverScan_ = now;
-  RECT next{};
+  lastSnapCursor_ = screen;
+
+  std::vector<RECT> nextChain;
   if (request_.mode == CaptureMode::Scroll) {
-    if (auto scrollable = FindScrollableRegionAt(screen)) next = *scrollable;
+    if (auto scrollable = FindScrollableRegionAt(screen)) {
+      AppendUniqueRect(nextChain, *scrollable, desktop_.bounds);
+    }
   }
-  if (!IsUsefulRect(next)) next = WindowRectBehind(screen, window_);
-  RECT clipped{};
-  if (IntersectRect(&clipped, &next, &desktop_.bounds)) next = clipped;
-  if (std::memcmp(&next, &hover_, sizeof(RECT)) != 0) {
-    hover_ = next;
-    InvalidateRect(window_, nullptr, FALSE);
+
+  WindowAtCtx ctx{screen, window_};
+  EnumWindows(FindTopWindowAt, reinterpret_cast<LPARAM>(&ctx));
+
+  if (ctx.found && uia_ && request_.mode != CaptureMode::Scroll) {
+    ComPtr<IUIAutomationElement> root;
+    ComPtr<IUIAutomationTreeWalker> walker;
+    if (SUCCEEDED(uia_->ElementFromHandle(ctx.found, &root)) && root &&
+        SUCCEEDED(uia_->get_ControlViewWalker(&walker)) && walker) {
+      CollectUiaHierarchyAt(uia_.Get(), walker.Get(), root.Get(), screen, desktop_.bounds, 0, nextChain);
+    }
   }
+  if (ctx.found) {
+    AppendUniqueRect(nextChain, ctx.rect, desktop_.bounds);
+  }
+
+  const RECT prevHover = hover_;
+  snapChain_ = std::move(nextChain);
+  if (snapChain_.empty()) {
+    snapDepth_ = 0;
+    hover_ = {};
+  } else {
+    if (request_.mode == CaptureMode::Window) {
+      snapDepth_ = static_cast<int>(snapChain_.size()) - 1;  // Top-level window first
+    } else {
+      snapDepth_ = std::clamp(snapDepth_, 0, static_cast<int>(snapChain_.size()) - 1);
+    }
+    hover_ = snapChain_[static_cast<size_t>(snapDepth_)];
+  }
+
+  if (std::memcmp(&prevHover, &hover_, sizeof(RECT)) != 0) {
+    InvalidateClientRect(ComputeSelectionDirtyRect(prevHover), 8);
+    InvalidateClientRect(ComputeSelectionDirtyRect(hover_), 8);
+  }
+}
+
+void CaptureOverlay::StepSnapDepth(int delta) {
+  if (stage_ != Stage::Aiming || snapChain_.empty()) return;
+  const int nextDepth = std::clamp(snapDepth_ + delta, 0,
+                                   static_cast<int>(snapChain_.size()) - 1);
+  if (nextDepth == snapDepth_) return;
+  const RECT prevHover = hover_;
+  snapDepth_ = nextDepth;
+  hover_ = snapChain_[static_cast<size_t>(snapDepth_)];
+  InvalidateClientRect(ComputeSelectionDirtyRect(prevHover), 8);
+  InvalidateClientRect(ComputeSelectionDirtyRect(hover_), 8);
+}
+
+void CaptureOverlay::CopyLoupeColor() {
+  RgbColor rgb{};
+  if (!SamplePixel(desktop_.image, cursorClient_.x, cursorClient_.y, &rgb)) return;
+  const std::wstring formatted = FormatColor(rgb.r, rgb.g, rgb.b, colorFormat_);
+  CopyTextToClipboard(window_, formatted);
+  const COLORREF cr = RGB(rgb.r, rgb.g, rgb.b);
+  pickedColor_ = cr;
+  pickedColorText_ = formatted;
+  colorHistory_.Add(cr);
+  BuildToolsPopover();
+  if (hooks_.onColorPicked) hooks_.onColorPicked(cr, formatted);
+  ShowInlineStatus(std::wstring(Tr(StrId::CopiedToast)) + L" " + formatted, 1100);
+}
+
+void CaptureOverlay::CycleColorFormat() {
+  colorFormat_ = NextColorFormat(colorFormat_);
+  InvalidateClientRect(ComputeLoupeRect(), 6);
+}
+
+void CaptureOverlay::ShowInlineStatus(std::wstring message, DWORD durationMs) {
+  statusText_ = std::move(message);
+  statusUntilMs_ = GetTickCount64() + durationMs;
+  SetTimer(window_, kStatusTimerId, durationMs + 30, nullptr);
+  InvalidateClientRect(ComputeLoupeRect(), 10);
+  if (stage_ == Stage::Editing) InvalidateClientRect(dockRect_, 24);
+}
+
+void CaptureOverlay::RunAutoRedactPii() {
+  if (stage_ != Stage::Editing) return;
+  if (!hooks_.ocrProvider) {
+    ShowInlineStatus(std::wstring(TrDual(L"OCR engine unavailable", L"未配置本地 OCR 引擎")), 1600);
+    return;
+  }
+  const Image current = RenderFinalSelection();
+  if (current.empty()) return;
+  const OcrResult ocr = hooks_.ocrProvider(current);
+  if (!ocr.ok || ocr.lines.empty()) {
+    ShowInlineStatus(std::wstring(TrDual(L"No text detected", L"未检测到可脱敏文本")), 1600);
+    return;
+  }
+  const ToolKind privTool = IsPrivacyTool(activeTool_) ? activeTool_ : ToolKind::Mosaic;
+  const size_t count = annotations_.AutoRedactPii(ocr.lines, privTool, style_.privacyStrength);
+  if (count > 0) {
+    wchar_t msg[96]{};
+    swprintf_s(msg, IsChinese() ? L"已自动打码 %zu 处敏感信息" : L"Redacted %zu PII items", count);
+    ShowInlineStatus(msg, 1800);
+    InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+    InvalidateClientRect(dockRect_, 6);
+  } else {
+    ShowInlineStatus(std::wstring(TrDual(L"No PII patterns found", L"未检测到敏感信息")), 1600);
+  }
+}
+
+void CaptureOverlay::StartInternalDelay(int seconds) {
+  if (!window_ || finishing_) return;
+  finishing_ = true;
+  KillTimer(window_, kReleaseTimerId);
+  KillTimer(window_, kStatusTimerId);
+  KillTimer(window_, kCaretTimerId);
+  if (activeWindow_ == window_) activeWindow_ = nullptr;
+  ReleaseCapture();
+  ShowWindow(window_, SW_HIDE);
+
+  HINSTANCE inst = instance_;
+  CaptureRequest req = request_;
+  req.delaySeconds = seconds;
+  auto cb = std::move(callback_);
+  auto hk = std::move(hooks_);
+  desktop_.image = {};
+  if (background_) { DeleteObject(background_); background_ = nullptr; }
+  if (backBuffer_) { DeleteObject(backBuffer_); backBuffer_ = nullptr; }
+  DestroyWindow(window_);
+
+  CaptureOverlay::Start(inst, req, std::nullopt, std::move(cb), std::move(hk));
+}
+
+void CaptureOverlay::EnterEditStage() {
+  if (request_.mode == CaptureMode::Record && recordFormat_ == RecordFormat::Mp4) {
+    selection_ = SnapRectForMp4(selection_);
+  }
+  stage_ = Stage::Editing;
+  toolsPopoverOpen_ = false;
+  rulerEnabled_ = false;
+  activeTool_ = ToolKind::Select;
+  annotations_.Clear();
+  dockCustomPos_ = false;
+  RefreshEditBase();
+  BuildEditDock();
+  InvalidateRect(window_, nullptr, FALSE);
+}
+
+void CaptureOverlay::RefreshEditBase() {
+  editBaseImage_ = RenderRawSelection();
 }
 
 FinishAction CaptureOverlay::CurrentAction() const {
   switch (request_.mode) {
-    case CaptureMode::Scroll: return FinishAction::Scroll;
-    case CaptureMode::Pin: return FinishAction::Pin;
+    case CaptureMode::Scroll:    return FinishAction::Scroll;
+    case CaptureMode::Pin:       return FinishAction::Pin;
     case CaptureMode::Translate: return FinishAction::Translate;
-    default: return FinishAction::Commit;
+    case CaptureMode::Ocr:       return FinishAction::Ocr;
+    case CaptureMode::Record:    return FinishAction::Record;
+    default:                     return FinishAction::Commit;
   }
 }
 
-Image CaptureOverlay::RenderSelection() const {
-  return CropImage(desktop_, selection_);
+Image CaptureOverlay::RenderRawSelection() const {
+  if (request_.shape == CaptureShape::Freehand && lassoPoints_.size() >= 3) {
+    const RECT bbox = PolygonBoundingBox(lassoPoints_);
+    RECT clipped{};
+    if (!IntersectRect(&clipped, &bbox, &desktop_.bounds) || !IsUsefulRect(clipped)) return {};
+    Image crop = CropImage(desktop_, clipped);
+    if (crop.empty()) return {};
+    std::vector<POINT> localPoly;
+    localPoly.reserve(lassoPoints_.size());
+    for (const POINT& pt : lassoPoints_) {
+      localPoly.push_back(POINT{pt.x - clipped.left, pt.y - clipped.top});
+    }
+    return ApplyPolygonMask(crop, localPoly);
+  }
+  Image crop = CropImage(desktop_, selection_);
+  if (crop.empty()) return {};
+  if (request_.shape == CaptureShape::Ellipse) {
+    return ApplyEllipseMask(crop);
+  }
+  return crop;
+}
+
+Image CaptureOverlay::RenderFinalSelection() const {
+  Image base = (stage_ == Stage::Editing && !editBaseImage_.empty())
+      ? editBaseImage_
+      : RenderRawSelection();
+  if (base.empty()) return {};
+  if (!annotations_.Empty()) {
+    return annotations_.Flatten(base);
+  }
+  return base;
 }
 
 void CaptureOverlay::BeginReleaseAnimation(FinishAction action) {
   pendingAction_ = action;
-  pendingImage_ = RenderSelection();
+  pendingImage_ = RenderFinalSelection();
   if (pendingImage_.empty()) {
     Finish(FinishAction::Cancel);
     return;
   }
-  animatingRelease_ = true;
+  if (ReducedMotion() || action == FinishAction::Scroll || action == FinishAction::Record) {
+    Finish(action);
+    return;
+  }
+  stage_ = Stage::Releasing;
   releaseStartMs_ = GetTickCount64();
   SetTimer(window_, kReleaseTimerId, 16, nullptr);
   InvalidateRect(window_, nullptr, FALSE);
@@ -434,26 +1462,63 @@ void CaptureOverlay::BeginReleaseAnimation(FinishAction action) {
 
 void CaptureOverlay::Finish(FinishAction action) {
   if (!window_ || finishing_) return;
+  if (typingText_) CommitInlineText(action != FinishAction::Cancel);
   finishing_ = true;
-  animatingRelease_ = false;
   KillTimer(window_, kReleaseTimerId);
+  KillTimer(window_, kStatusTimerId);
+  KillTimer(window_, kCaretTimerId);
   if (activeWindow_ == window_) activeWindow_ = nullptr;
   ReleaseCapture();
   ShowWindow(window_, SW_HIDE);
+
   OverlayResult result;
   result.action = action;
-  result.screenRect = selection_;
+  result.mode = request_.mode;
+  result.shape = request_.shape;
   result.temporary = request_.temporary;
-  if (action != FinishAction::Cancel) {
-    result.image = pendingImage_.empty() ? RenderSelection() : std::move(pendingImage_);
+  result.hadAnnotations = !annotations_.Empty();
+  result.pickedColor = pickedColor_;
+  result.pickedColorText = pickedColorText_;
+  result.recordFormat = recordFormat_;
+  result.recordFps = recordFps_;
+
+  if (request_.shape == CaptureShape::Freehand && lassoPoints_.size() >= 3) {
+    RECT bbox = PolygonBoundingBox(lassoPoints_);
+    RECT clipped{};
+    if (IntersectRect(&clipped, &bbox, &desktop_.bounds)) selection_ = clipped;
   }
+  if (action == FinishAction::Record && recordFormat_ == RecordFormat::Mp4 && IsUsefulRect(selection_)) {
+    selection_ = SnapRectForMp4(selection_);
+  }
+  result.screenRect = selection_;
+
+  if (action != FinishAction::Cancel) {
+    result.image = pendingImage_.empty() ? RenderFinalSelection() : std::move(pendingImage_);
+  }
+
   desktop_.image = {};
+  editBaseImage_ = {};
   if (background_) { DeleteObject(background_); background_ = nullptr; }
   if (backBuffer_) { DeleteObject(backBuffer_); backBuffer_ = nullptr; }
+
   auto callback = std::move(callback_);
-  const HWND window = window_;
-  DestroyWindow(window);
+  const HWND wnd = window_;
+  DestroyWindow(wnd);
   if (callback) callback(std::move(result));
+}
+
+void CaptureOverlay::CommitInlineText(bool keep) {
+  if (!typingText_) return;
+  typingText_ = false;
+  KillTimer(window_, kCaretTimerId);
+  if (!keep || typingBuffer_.empty()) {
+    if (typingAnnoId_ != 0) annotations_.Remove(typingAnnoId_);
+  } else if (typingAnnoId_ != 0) {
+    annotations_.SetText(typingAnnoId_, typingBuffer_);
+  }
+  typingAnnoId_ = 0;
+  typingBuffer_.clear();
+  InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
 }
 
 void CaptureOverlay::Paint() {
@@ -464,6 +1529,7 @@ void CaptureOverlay::Paint() {
   RECT clip = paint.rcPaint;
   if (IsRectEmpty(&clip)) clip = RECT{0, 0, fullW, fullH};
   const int clipW = std::max(1, RectWidth(clip)), clipH = std::max(1, RectHeight(clip));
+
   HDC bufferDc = CreateCompatibleDC(windowDc);
   HGDIOBJ oldBuffer = SelectObject(bufferDc, backBuffer_);
   HDC source = CreateCompatibleDC(bufferDc);
@@ -474,82 +1540,152 @@ void CaptureOverlay::Paint() {
 
   {
     const auto& theme = CurrentTheme();
-    Gdiplus::Graphics graphics(bufferDc);
-    graphics.SetClip(Gdiplus::Rect(clip.left, clip.top, clipW, clipH));
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    Gdiplus::Graphics g(bufferDc);
+    g.SetClip(Gdiplus::Rect(clip.left, clip.top, clipW, clipH));
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-    const RECT activeScreen = (dragging_ || animatingRelease_) ? selection_ : hover_;
+    const bool isSelectionLive = (stage_ == Stage::Dragging || stage_ == Stage::Editing ||
+                                  stage_ == Stage::Releasing);
+    const RECT activeScreen = isSelectionLive ? selection_ : hover_;
     const bool hasActiveRect = IsUsefulRect(activeScreen);
     const RECT active = hasActiveRect ? ToClientRect(activeScreen) : RECT{};
 
+    // 1. Dimming veil (with rectangular, elliptical, or freehand lasso cutout!)
     Gdiplus::SolidBrush shade(theme.overlayShade);
-    if (!hasActiveRect) {
-      graphics.FillRectangle(&shade, 0, 0, fullW, fullH);
+    if (request_.shape == CaptureShape::Freehand && lassoPoints_.size() >= 3 && isSelectionLive) {
+      Gdiplus::GraphicsPath polyPath;
+      std::vector<Gdiplus::PointF> pts;
+      pts.reserve(lassoPoints_.size());
+      for (const POINT& p : lassoPoints_) {
+        pts.emplace_back(static_cast<float>(p.x - desktop_.bounds.left),
+                         static_cast<float>(p.y - desktop_.bounds.top));
+      }
+      polyPath.AddPolygon(pts.data(), static_cast<INT>(pts.size()));
+      Gdiplus::Region shadeRegion(Gdiplus::Rect(0, 0, fullW, fullH));
+      shadeRegion.Exclude(&polyPath);
+      g.FillRegion(&shade, &shadeRegion);
+    } else if (request_.shape == CaptureShape::Ellipse && hasActiveRect && isSelectionLive) {
+      Gdiplus::GraphicsPath ellPath;
+      ellPath.AddEllipse(static_cast<float>(active.left), static_cast<float>(active.top),
+                         static_cast<float>(RectWidth(active)), static_cast<float>(RectHeight(active)));
+      Gdiplus::Region shadeRegion(Gdiplus::Rect(0, 0, fullW, fullH));
+      shadeRegion.Exclude(&ellPath);
+      g.FillRegion(&shade, &shadeRegion);
+    } else if (!hasActiveRect) {
+      g.FillRectangle(&shade, 0, 0, fullW, fullH);
     } else {
-      graphics.FillRectangle(&shade, 0, 0, fullW, std::max(0L, active.top));
-      graphics.FillRectangle(&shade, 0, active.bottom, fullW, std::max(0L, fullH - active.bottom));
-      graphics.FillRectangle(&shade, 0, active.top, std::max(0L, active.left), RectHeight(active));
-      graphics.FillRectangle(&shade, active.right, active.top,
-                             std::max(0L, fullW - active.right), RectHeight(active));
+      g.FillRectangle(&shade, 0, 0, fullW, std::max(0L, active.top));
+      g.FillRectangle(&shade, 0, active.bottom, fullW, std::max(0L, fullH - active.bottom));
+      g.FillRectangle(&shade, 0, active.top, std::max(0L, active.left), RectHeight(active));
+      g.FillRectangle(&shade, active.right, active.top,
+                      std::max(0L, fullW - active.right), RectHeight(active));
     }
 
-    // Cyber HUD full-screen crosshair guides while aiming (before dragging/release)
-    if (theme.style == ThemeStyle::CyberHud && !dragging_ && !animatingRelease_ && hasCursor_) {
-      Gdiplus::Pen guide(WithAlpha(theme.accentPrimary, 42), 1.0f);
-      graphics.DrawLine(&guide, 0, cursorClient_.y, fullW, cursorClient_.y);
-      graphics.DrawLine(&guide, cursorClient_.x, 0, cursorClient_.x, fullH);
+    // 2. CyberHud full-screen crosshair guides while aiming
+    if (theme.style == ThemeStyle::CyberHud && stage_ == Stage::Aiming && hasCursor_) {
+      Gdiplus::Pen guide(WithAlpha(theme.accentPrimary, 46), 1.0f);
+      g.DrawLine(&guide, 0, cursorClient_.y, fullW, cursorClient_.y);
+      g.DrawLine(&guide, cursorClient_.x, 0, cursorClient_.x, fullH);
     }
 
-    if (hasActiveRect) {
+    // 3. Edit Stage non-destructive vector annotations rendered live over selection!
+    if (stage_ == Stage::Editing && hasActiveRect && !editBaseImage_.empty() && !annotations_.Empty()) {
+      const Gdiplus::RectF destF(static_cast<float>(active.left), static_cast<float>(active.top),
+                                 static_cast<float>(RectWidth(active)), static_cast<float>(RectHeight(active)));
+      annotations_.Render(g, editBaseImage_, destF, activeTool_ == ToolKind::Select);
+    }
+
+    // 4. Freehand lasso live contour
+    if (request_.shape == CaptureShape::Freehand && lassoPoints_.size() >= 2 && isSelectionLive) {
+      std::vector<Gdiplus::PointF> pts;
+      pts.reserve(lassoPoints_.size());
+      for (const POINT& p : lassoPoints_) {
+        pts.emplace_back(static_cast<float>(p.x - desktop_.bounds.left),
+                         static_cast<float>(p.y - desktop_.bounds.top));
+      }
+      Gdiplus::Pen glow(theme.selectionGlow, 4.0f * uiScale_);
+      Gdiplus::Pen pen(theme.selectionBorder, 1.8f * uiScale_);
+      if (stage_ == Stage::Dragging) {
+        g.DrawLines(&glow, pts.data(), static_cast<INT>(pts.size()));
+        g.DrawLines(&pen, pts.data(), static_cast<INT>(pts.size()));
+      } else {
+        g.DrawPolygon(&glow, pts.data(), static_cast<INT>(pts.size()));
+        g.DrawPolygon(&pen, pts.data(), static_cast<INT>(pts.size()));
+      }
+    }
+
+    // 5. Active Selection / Hover frame, handles, dimension pill & release animation
+    if (hasActiveRect && (request_.shape != CaptureShape::Freehand || stage_ == Stage::Aiming)) {
       const Gdiplus::RectF activeF(static_cast<float>(active.left), static_cast<float>(active.top),
                                    static_cast<float>(RectWidth(active) - 1),
                                    static_cast<float>(RectHeight(active) - 1));
-      if (theme.style == ThemeStyle::StudioMono && dragging_ && !animatingRelease_ &&
+
+      if (theme.style == ThemeStyle::StudioMono && stage_ == Stage::Dragging &&
+          request_.shape == CaptureShape::Rectangle &&
           RectWidth(active) > 36 && RectHeight(active) > 36) {
         Gdiplus::Pen darkThirds(Gdiplus::Color(36, 0, 0, 0), 1.0f);
         Gdiplus::Pen lightThirds(Gdiplus::Color(60, 255, 255, 255), 1.0f);
         const float w3 = activeF.Width / 3.0f, h3 = activeF.Height / 3.0f;
-        graphics.DrawLine(&darkThirds, activeF.X + w3 + 1.0f, activeF.Y, activeF.X + w3 + 1.0f, activeF.GetBottom());
-        graphics.DrawLine(&darkThirds, activeF.X + w3 * 2.0f + 1.0f, activeF.Y, activeF.X + w3 * 2.0f + 1.0f, activeF.GetBottom());
-        graphics.DrawLine(&darkThirds, activeF.X, activeF.Y + h3 + 1.0f, activeF.GetRight(), activeF.Y + h3 + 1.0f);
-        graphics.DrawLine(&darkThirds, activeF.X, activeF.Y + h3 * 2.0f + 1.0f, activeF.GetRight(), activeF.Y + h3 * 2.0f + 1.0f);
-        graphics.DrawLine(&lightThirds, activeF.X + w3, activeF.Y, activeF.X + w3, activeF.GetBottom());
-        graphics.DrawLine(&lightThirds, activeF.X + w3 * 2.0f, activeF.Y, activeF.X + w3 * 2.0f, activeF.GetBottom());
-        graphics.DrawLine(&lightThirds, activeF.X, activeF.Y + h3, activeF.GetRight(), activeF.Y + h3);
-        graphics.DrawLine(&lightThirds, activeF.X, activeF.Y + h3 * 2.0f, activeF.GetRight(), activeF.Y + h3 * 2.0f);
+        g.DrawLine(&darkThirds, activeF.X + w3 + 1.0f, activeF.Y, activeF.X + w3 + 1.0f, activeF.GetBottom());
+        g.DrawLine(&darkThirds, activeF.X + w3 * 2.0f + 1.0f, activeF.Y, activeF.X + w3 * 2.0f + 1.0f, activeF.GetBottom());
+        g.DrawLine(&darkThirds, activeF.X, activeF.Y + h3 + 1.0f, activeF.GetRight(), activeF.Y + h3 + 1.0f);
+        g.DrawLine(&darkThirds, activeF.X, activeF.Y + h3 * 2.0f + 1.0f, activeF.GetRight(), activeF.Y + h3 * 2.0f + 1.0f);
+        g.DrawLine(&lightThirds, activeF.X + w3, activeF.Y, activeF.X + w3, activeF.GetBottom());
+        g.DrawLine(&lightThirds, activeF.X + w3 * 2.0f, activeF.Y, activeF.X + w3 * 2.0f, activeF.GetBottom());
+        g.DrawLine(&lightThirds, activeF.X, activeF.Y + h3, activeF.GetRight(), activeF.Y + h3);
+        g.DrawLine(&lightThirds, activeF.X, activeF.Y + h3 * 2.0f, activeF.GetRight(), activeF.Y + h3 * 2.0f);
       }
 
-      if (!animatingRelease_) {
-        if (theme.style != ThemeStyle::StudioMono) {
+      if (stage_ != Stage::Releasing) {
+        if (request_.shape == CaptureShape::Ellipse && isSelectionLive) {
           Gdiplus::Pen glow(theme.selectionGlow, 4.0f * uiScale_);
-          graphics.DrawRectangle(&glow, active.left, active.top,
-                                 RectWidth(active) - 1, RectHeight(active) - 1);
+          g.DrawEllipse(&glow, activeF);
+          Gdiplus::Pen border(theme.selectionBorder, 1.8f);
+          g.DrawEllipse(&border, activeF);
+        } else {
+          if (theme.style != ThemeStyle::StudioMono) {
+            Gdiplus::Pen glow(theme.selectionGlow, 4.0f * uiScale_);
+            g.DrawRectangle(&glow, active.left, active.top,
+                            RectWidth(active) - 1, RectHeight(active) - 1);
+          }
+          Gdiplus::Pen border(theme.selectionBorder, 1.6f);
+          g.DrawRectangle(&border, active.left, active.top,
+                          RectWidth(active) - 1, RectHeight(active) - 1);
         }
-        Gdiplus::Pen border(theme.selectionBorder, 1.5f);
-        graphics.DrawRectangle(&border, active.left, active.top,
-                               RectWidth(active) - 1, RectHeight(active) - 1);
 
-        if (theme.style == ThemeStyle::StudioMono) {
-          DrawCornerBrackets(graphics, activeF, theme.selectionBorder,
+        if (stage_ == Stage::Editing) {
+          DrawHandleNodes(g, active, uiScale_, theme, true);
+        } else if (theme.style == ThemeStyle::StudioMono) {
+          DrawCornerBrackets(g, activeF, theme.selectionBorder,
                              13.0f * uiScale_, std::max(1.8f, 2.2f * uiScale_));
         } else if (theme.style == ThemeStyle::CyberHud) {
-          DrawCornerBrackets(graphics, activeF, theme.selectionHandle,
+          DrawCornerBrackets(g, activeF, theme.selectionHandle,
                              12.0f * uiScale_, std::max(1.6f, 2.0f * uiScale_), 2.0f * uiScale_);
-        } else if (dragging_) {
-          DrawHandleNodes(graphics, active, uiScale_, theme);
+        } else if (stage_ == Stage::Dragging) {
+          DrawHandleNodes(g, active, uiScale_, theme, false);
         }
 
-        if (dragging_) {
-          wchar_t dimensions[96]{};
-          if (theme.style == ThemeStyle::StudioMono) {
-            swprintf_s(dimensions, L"%d × %d  ·  %d,%d",
-                       RectWidth(selection_), RectHeight(selection_),
-                       selection_.left, selection_.top);
-          } else {
-            swprintf_s(dimensions, L"%d × %d", RectWidth(selection_), RectHeight(selection_));
+        // Dimension pill (shown when dragging, editing, or hovering UIA element with depth)
+        if (stage_ == Stage::Dragging || stage_ == Stage::Editing || snapChain_.size() > 1) {
+          RECT displayRect = activeScreen;
+          if (request_.mode == CaptureMode::Record && recordFormat_ == RecordFormat::Mp4) {
+            displayRect = SnapRectForMp4(activeScreen);
           }
-          const float badgeW = (theme.style == ThemeStyle::StudioMono ? 162.0f : 96.0f) * uiScale_;
+          wchar_t dims[96]{};
+          if (stage_ == Stage::Aiming && snapChain_.size() > 1) {
+            swprintf_s(dims, L"%d × %d  ·  %d/%zu",
+                       RectWidth(displayRect), RectHeight(displayRect),
+                       snapDepth_ + 1, snapChain_.size());
+          } else if (theme.style == ThemeStyle::StudioMono) {
+            swprintf_s(dims, L"%d × %d  ·  %d,%d",
+                       RectWidth(displayRect), RectHeight(displayRect),
+                       displayRect.left, displayRect.top);
+          } else {
+            swprintf_s(dims, L"%d × %d", RectWidth(displayRect), RectHeight(displayRect));
+          }
+          const float badgeW = (stage_ == Stage::Aiming && snapChain_.size() > 1 ? 154.0f
+              : (theme.style == ThemeStyle::StudioMono ? 166.0f : 102.0f)) * uiScale_;
           const float badgeH = 23.0f * uiScale_;
           const float badgeY = active.top - badgeH - 8.0f * uiScale_ >= 4.0f
               ? active.top - badgeH - 8.0f * uiScale_
@@ -557,121 +1693,574 @@ void CaptureOverlay::Paint() {
           Gdiplus::RectF badge(static_cast<float>(active.left), badgeY, badgeW, badgeH);
           auto badgePath = CreateThemePath(badge, theme.buttonRadius * uiScale_, theme.chamfered);
           Gdiplus::SolidBrush badgeFill(theme.bgGradientStart);
-          graphics.FillPath(&badgeFill, badgePath.get());
+          g.FillPath(&badgeFill, badgePath.get());
           Gdiplus::Pen badgeBorder(theme.borderColor, 1.0f);
-          graphics.DrawPath(&badgeBorder, badgePath.get());
-          DrawTextPx(graphics, dimensions, badge, 11.5f * uiScale_, theme.textPrimary);
+          g.DrawPath(&badgeBorder, badgePath.get());
+          DrawTextPx(g, dims, badge, 11.0f * uiScale_, theme.textPrimary,
+                     Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentCenter, MonoFontFamily());
         }
       } else {
         const float duration = ReleaseDurationMs(theme.style);
-        const float t = std::clamp(static_cast<float>(GetTickCount64() - releaseStartMs_) / duration, 0.0f, 1.0f);
+        const float t = std::clamp(
+            static_cast<float>(GetTickCount64() - releaseStartMs_) / duration, 0.0f, 1.0f);
         Gdiplus::Pen border(WithAlpha(theme.selectionBorder,
             static_cast<BYTE>(std::clamp(230.0f * (1.0f - t), 0.0f, 255.0f))), 1.5f);
-        graphics.DrawRectangle(&border, active.left, active.top,
-                               RectWidth(active) - 1, RectHeight(active) - 1);
-        DrawReleaseEffect(graphics, active, t, uiScale_, theme);
+        g.DrawRectangle(&border, active.left, active.top,
+                        RectWidth(active) - 1, RectHeight(active) - 1);
+        DrawReleaseEffect(g, active, t, uiScale_, theme);
       }
     }
 
-    if (!animatingRelease_) {
-      const auto transform = graphics.Save();
-      graphics.TranslateTransform(static_cast<float>(modeBar_.left), static_cast<float>(modeBar_.top));
-      graphics.ScaleTransform(uiScale_, uiScale_);
+    // 6. Shottr-style 4-Way Smart Pixel Ruler (M toggle when aiming)
+    if (rulerEnabled_ && stage_ == Stage::Aiming && currentRuler_.valid) {
+      const auto& m = currentRuler_;
+      Gdiplus::Pen rayPen(theme.accentSecondary, std::max(1.2f, 1.5f * uiScale_));
+      Gdiplus::Pen capPen(theme.accentPrimary, std::max(1.4f, 1.8f * uiScale_));
+      const float cap = 5.0f * uiScale_;
 
-      Gdiplus::RectF shadowRect(-2.0f, 3.0f, kBarWidth + 4.0f, kBarHeight + 5.0f);
-      auto shadowPath = CreateThemePath(shadowRect, theme.panelRadius + 1.0f, theme.chamfered);
-      Gdiplus::SolidBrush shadow(Gdiplus::Color(theme.isLight ? 36 : 60, 0, 0, 0));
-      graphics.FillPath(&shadow, shadowPath.get());
+      g.DrawLine(&rayPen, m.leftX, m.originY, m.rightX - 1, m.originY);
+      g.DrawLine(&rayPen, m.originX, m.topY, m.originX, m.bottomY - 1);
 
-      Gdiplus::RectF barRect(0, 0, kBarWidth, kBarHeight);
-      auto barPath = CreateThemePath(barRect, theme.panelRadius, theme.chamfered);
-      Gdiplus::LinearGradientBrush bar(
-          Gdiplus::PointF(barRect.X, barRect.Y), Gdiplus::PointF(barRect.GetRight(), barRect.GetBottom()),
-          theme.bgGradientStart, theme.bgGradientEnd);
-      graphics.FillPath(&bar, barPath.get());
-      Gdiplus::Pen barBorder(theme.borderColor, 1.0f);
-      graphics.DrawPath(&barBorder, barPath.get());
-      const float shineInset = theme.chamfered ? theme.panelRadius + 4.0f : 18.0f;
-      Gdiplus::Pen topShine(theme.topShineColor, 1.0f);
-      graphics.DrawLine(&topShine, shineInset, 1.0f, kBarWidth - shineInset, 1.0f);
+      // End caps
+      g.DrawLine(&capPen, static_cast<float>(m.leftX), m.originY - cap,
+                 static_cast<float>(m.leftX), m.originY + cap);
+      g.DrawLine(&capPen, static_cast<float>(m.rightX - 1), m.originY - cap,
+                 static_cast<float>(m.rightX - 1), m.originY + cap);
+      g.DrawLine(&capPen, m.originX - cap, static_cast<float>(m.topY),
+                 m.originX + cap, static_cast<float>(m.topY));
+      g.DrawLine(&capPen, m.originX - cap, static_cast<float>(m.bottomY - 1),
+                 m.originX + cap, static_cast<float>(m.bottomY - 1));
 
-      DrawTextPx(graphics, L"捷截桀", Gdiplus::RectF(14.0f, 7.0f, 74.0f, 21.0f), 13.0f,
-          theme.textPrimary, Gdiplus::FontStyleBold, Gdiplus::StringAlignmentNear);
-      DrawTextPx(graphics, L"随手截 · 随处贴", Gdiplus::RectF(14.0f, 28.0f, 78.0f, 15.0f), 9.0f,
-          theme.textAccent, Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentNear);
+      auto drawRulerPill = [&](float cx, float cy, const wchar_t* txt) {
+        const float pw = 48.0f * uiScale_, ph = 18.0f * uiScale_;
+        Gdiplus::RectF box(cx - pw * 0.5f, cy - ph * 0.5f, pw, ph);
+        auto p = CreateThemePath(box, 5.0f * uiScale_, theme.chamfered);
+        Gdiplus::SolidBrush bg(theme.bgGradientStart);
+        g.FillPath(&bg, p.get());
+        Gdiplus::Pen bd(theme.accentSecondary, 1.0f);
+        g.DrawPath(&bd, p.get());
+        DrawTextPx(g, txt, box, 10.0f * uiScale_, theme.textPrimary,
+                   Gdiplus::FontStyleBold, Gdiplus::StringAlignmentCenter, MonoFontFamily());
+      };
 
-      const int activeMode = ModeIndex(request_.mode);
-      for (int i = 0; i < static_cast<int>(modeButtons_.size()); ++i) {
-        const RECT button{kButtonStartX + i * kButtonStep, 7,
-                          kButtonStartX + i * kButtonStep + kButtonWidth, 47};
-        if (i == activeMode || i == hotModeButton_) {
-          Gdiplus::RectF buttonRect(static_cast<float>(button.left), static_cast<float>(button.top),
-                                    static_cast<float>(RectWidth(button)), static_cast<float>(RectHeight(button)));
-          auto buttonPath = CreateThemePath(buttonRect, theme.buttonRadius, theme.chamfered);
-          if (i == activeMode) {
-            Gdiplus::LinearGradientBrush selected(
-                Gdiplus::PointF(buttonRect.X, buttonRect.Y),
-                Gdiplus::PointF(buttonRect.GetRight(), buttonRect.GetBottom()),
-                theme.accentGradStart, theme.accentGradEnd);
-            graphics.FillPath(&selected, buttonPath.get());
-            Gdiplus::Pen selectedBorder(theme.accentBorder, 1.0f);
-            graphics.DrawPath(&selectedBorder, buttonPath.get());
-          } else {
-            const auto accent = theme.accentPrimary;
-            Gdiplus::SolidBrush hovered(Gdiplus::Color(
-                36, accent.GetR(), accent.GetG(), accent.GetB()));
-            graphics.FillPath(&hovered, buttonPath.get());
-          }
+      wchar_t buf[32]{};
+      swprintf_s(buf, L"%dpx", m.width);
+      drawRulerPill((m.leftX + m.rightX) * 0.5f, m.originY - 14.0f * uiScale_, buf);
+      swprintf_s(buf, L"%dpx", m.height);
+      drawRulerPill(m.originX + 30.0f * uiScale_, (m.topY + m.bottomY) * 0.5f, buf);
+    }
+
+    // 7. 11x11 Precision Loupe & Color Picker (152 x 188 logical px)
+    const RECT loupeRect = ComputeLoupeRect();
+    if (!IsRectEmpty(&loupeRect)) {
+      const auto saveLoupe = g.Save();
+      g.TranslateTransform(static_cast<float>(loupeRect.left), static_cast<float>(loupeRect.top));
+      g.ScaleTransform(uiScale_, uiScale_);
+
+      Gdiplus::RectF box(0.0f, 0.0f, kLoupeW, kLoupeH);
+      auto lPath = CreateThemePath(box, theme.panelRadius * 0.85f, theme.chamfered);
+      Gdiplus::LinearGradientBrush lBg(Gdiplus::PointF(0, 0), Gdiplus::PointF(kLoupeW, kLoupeH),
+                                       theme.bgGradientStart, theme.bgGradientEnd);
+      g.FillPath(&lBg, lPath.get());
+      Gdiplus::Pen lBorder(theme.borderColor, 1.0f);
+      g.DrawPath(&lBorder, lPath.get());
+
+      // 11x11 magnified pixel grid (132 x 132 @ 12px/cell)
+      constexpr int kCells = 11;
+      constexpr int kHalf = 5;
+      constexpr float kCell = 12.0f;
+      constexpr float kGridX = 10.0f;
+      constexpr float kGridY = 10.0f;
+
+      for (int dy = -kHalf; dy <= kHalf; ++dy) {
+        for (int dx = -kHalf; dx <= kHalf; ++dx) {
+          RgbColor pxCol{0, 0, 0};
+          SamplePixel(desktop_.image, cursorClient_.x + dx, cursorClient_.y + dy, &pxCol);
+          Gdiplus::SolidBrush cellBrush(Gdiplus::Color(255, pxCol.r, pxCol.g, pxCol.b));
+          g.FillRectangle(&cellBrush,
+                          kGridX + (dx + kHalf) * kCell,
+                          kGridY + (dy + kHalf) * kCell,
+                          kCell, kCell);
         }
-        const Gdiplus::Color iconColor = (i == activeMode && theme.isLight)
-            ? Gdiplus::Color(255, 255, 255, 255) : theme.textPrimary;
-        const Gdiplus::Color labelColor = (i == activeMode && theme.isLight)
-            ? Gdiplus::Color(245, 255, 255, 255) : theme.textSecondary;
-        const Gdiplus::RectF iconBox(static_cast<float>(button.left + (kButtonWidth - 13) / 2),
-                                     static_cast<float>(button.top + 5), 13.0f, 13.0f);
-        DrawUiIcon(graphics, kModes[i].icon, iconBox, iconColor, 1.35f);
-        DrawTextPx(graphics, kModes[i].label,
-            Gdiplus::RectF(static_cast<float>(button.left), static_cast<float>(button.top + 21),
-                           static_cast<float>(RectWidth(button)), 17.0f), 10.5f, labelColor);
       }
 
-      const RECT copyToggle{kToggleLeft, 8, kToggleRight, 46};
-      Gdiplus::RectF toggleRect(static_cast<float>(copyToggle.left), static_cast<float>(copyToggle.top),
-                                static_cast<float>(RectWidth(copyToggle)), static_cast<float>(RectHeight(copyToggle)));
-      auto togglePath = CreateThemePath(toggleRect, theme.buttonRadius, theme.chamfered);
-      const Gdiplus::Color toggleColor = request_.temporary
-          ? theme.tempToggleFill
-          : Gdiplus::Color(hotCopyToggle_ ? 48 : 28,
-              theme.accentPrimary.GetR(), theme.accentPrimary.GetG(),
-              theme.accentPrimary.GetB());
-      Gdiplus::SolidBrush toggleFill(toggleColor);
-      graphics.FillPath(&toggleFill, togglePath.get());
-      Gdiplus::Pen toggleBorder(request_.temporary ? theme.tempToggleBorder : theme.borderColor, 1.0f);
-      graphics.DrawPath(&toggleBorder, togglePath.get());
-      Gdiplus::SolidBrush statusDot(request_.temporary ? theme.statusDotActive : theme.statusDotNormal);
-      graphics.FillEllipse(&statusDot, copyToggle.left + 11, copyToggle.top + 10, 6, 6);
-      DrawTextPx(graphics, request_.temporary ? L"仅复制图片" : L"复制图片并保存",
-          Gdiplus::RectF(static_cast<float>(copyToggle.left + 22), static_cast<float>(copyToggle.top + 2),
-                         static_cast<float>(RectWidth(copyToggle) - 26), 19.0f), 11.0f,
-          theme.textPrimary, Gdiplus::FontStyleBold, Gdiplus::StringAlignmentNear);
-      DrawTextPx(graphics, L"Shift 切换",
-          Gdiplus::RectF(static_cast<float>(copyToggle.left + 22), static_cast<float>(copyToggle.top + 19),
-                         static_cast<float>(RectWidth(copyToggle) - 26), 15.0f), 9.0f,
-          theme.textMuted, Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentNear);
+      // Subtle pixel grid lines
+      Gdiplus::Pen gridPen(theme.loupeGridLine, 0.6f);
+      for (int i = 0; i <= kCells; ++i) {
+        const float pos = i * kCell;
+        g.DrawLine(&gridPen, kGridX + pos, kGridY, kGridX + pos, kGridY + kCells * kCell);
+        g.DrawLine(&gridPen, kGridX, kGridY + pos, kGridX + kCells * kCell, kGridY + pos);
+      }
 
-      const wchar_t* hint = request_.mode == CaptureMode::Scroll
-          ? L"点击滚动区域或拖动框选   ·   1–6 切换模式   ·   Esc 取消"
-          : L"拖动框选，松开即完成   ·   1–6 切换模式   ·   Esc / 右键取消";
-      auto hintPath = CreateThemePath(Gdiplus::RectF(95.0f, 62.0f, 430.0f, 24.0f),
-                                      theme.buttonRadius, theme.chamfered);
-      Gdiplus::SolidBrush hintFill(theme.bgGradientEnd);
-      graphics.FillPath(&hintFill, hintPath.get());
-      Gdiplus::Pen hintBorder(Gdiplus::Color(56, theme.borderColor.GetR(),
-          theme.borderColor.GetG(), theme.borderColor.GetB()), 1.0f);
-      graphics.DrawPath(&hintBorder, hintPath.get());
-      DrawTextPx(graphics, hint, Gdiplus::RectF(103.0f, 62.0f, 414.0f, 24.0f),
-                 10.5f, theme.textSecondary);
-      graphics.Restore(transform);
+      // Glowing accent center pixel reticle
+      const float cx = kGridX + kHalf * kCell;
+      const float cy = kGridY + kHalf * kCell;
+      Gdiplus::Pen reticleOuter(Gdiplus::Color(220, 0, 0, 0), 2.4f);
+      Gdiplus::Pen reticleInner(theme.accentPrimary, 1.5f);
+      g.DrawRectangle(&reticleOuter, cx, cy, kCell, kCell);
+      g.DrawRectangle(&reticleInner, cx, cy, kCell, kCell);
+
+      // Footer color info + coordinates
+      RgbColor centerRgb{};
+      SamplePixel(desktop_.image, cursorClient_.x, cursorClient_.y, &centerRgb);
+      Gdiplus::SolidBrush swatch(Gdiplus::Color(255, centerRgb.r, centerRgb.g, centerRgb.b));
+      g.FillEllipse(&swatch, 10.0f, 149.0f, 14.0f, 14.0f);
+      Gdiplus::Pen swRim(theme.borderStrong, 1.0f);
+      g.DrawEllipse(&swRim, 10.0f, 149.0f, 14.0f, 14.0f);
+
+      const bool showStatus = !statusText_.empty() && GetTickCount64() < statusUntilMs_;
+      const std::wstring colorText = showStatus
+          ? statusText_
+          : FormatColor(centerRgb.r, centerRgb.g, centerRgb.b, colorFormat_);
+      DrawTextPx(g, colorText, Gdiplus::RectF(28.0f, 146.0f, 114.0f, 19.0f),
+                 10.0f, showStatus ? theme.semanticSuccess : theme.textPrimary,
+                 Gdiplus::FontStyleBold, Gdiplus::StringAlignmentNear, MonoFontFamily());
+
+      wchar_t meta[48]{};
+      if (stage_ == Stage::Dragging && IsUsefulRect(selection_)) {
+        swprintf_s(meta, L"%d×%d · %s", RectWidth(selection_), RectHeight(selection_),
+                   ColorFormatLabel(colorFormat_).c_str());
+      } else {
+        const POINT sp = ToScreenPoint(cursorClient_);
+        swprintf_s(meta, L"%d,%d · C/Tab", sp.x, sp.y);
+      }
+      DrawTextPx(g, meta, Gdiplus::RectF(10.0f, 167.0f, 132.0f, 16.0f),
+                 9.0f, theme.textMuted, Gdiplus::FontStyleRegular,
+                 Gdiplus::StringAlignmentNear, MonoFontFamily());
+
+      g.Restore(saveLoupe);
+    }
+
+    // 8. Top Floating Mode Bar (674 x 52 logical px)
+    if (stage_ != Stage::Releasing) {
+      const auto saveBar = g.Save();
+      g.TranslateTransform(static_cast<float>(modeBar_.left), static_cast<float>(modeBar_.top));
+      g.ScaleTransform(uiScale_, uiScale_);
+
+      // Shadow
+      auto shadowPath = CreateThemePath(Gdiplus::RectF(-2.0f, 3.0f, kBarWidth + 4.0f, kBarHeight + 5.0f),
+                                        theme.panelRadius + 1.0f, theme.chamfered);
+      Gdiplus::SolidBrush shadow(Gdiplus::Color(theme.isLight ? 36 : 64, 0, 0, 0));
+      g.FillPath(&shadow, shadowPath.get());
+
+      // Main glass pill
+      Gdiplus::RectF barRect(0.0f, 0.0f, kBarWidth, kBarHeight);
+      auto barPath = CreateThemePath(barRect, theme.panelRadius, theme.chamfered);
+      Gdiplus::LinearGradientBrush barBg(
+          Gdiplus::PointF(0, 0), Gdiplus::PointF(kBarWidth, kBarHeight),
+          theme.bgGradientStart, theme.bgGradientEnd);
+      g.FillPath(&barBg, barPath.get());
+      Gdiplus::Pen barBorder(theme.borderColor, 1.0f);
+      g.DrawPath(&barBorder, barPath.get());
+      const float shineInset = theme.chamfered ? theme.panelRadius + 4.0f : 18.0f;
+      Gdiplus::Pen topShine(theme.topShineColor, 1.0f);
+      g.DrawLine(&topShine, shineInset, 1.0f, kBarWidth - shineInset, 1.0f);
+
+      // Left Brand Lockup (60px)
+      DrawBrandMark(g, Gdiplus::RectF(10.0f, 14.0f, 24.0f, 24.0f), theme);
+      DrawTextPx(g, kBrandShort, Gdiplus::RectF(37.0f, IsChinese() ? 9.0f : 14.0f, 32.0f, 18.0f),
+                 12.5f, theme.textPrimary, Gdiplus::FontStyleBold, Gdiplus::StringAlignmentNear);
+      if (IsChinese()) {
+        DrawTextPx(g, kLegacyAppName, Gdiplus::RectF(37.0f, 27.0f, 34.0f, 13.0f),
+                   8.5f, theme.textAccent, Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentNear);
+      }
+
+      Gdiplus::Pen divPen(theme.borderSubtle, 1.0f);
+      g.DrawLine(&divPen, 71.0f, 11.0f, 71.0f, 41.0f);
+
+      // Center 8 Mode Buttons
+      const int activeIdx = ModeButtonIndexFor(request_.mode);
+      for (int i = 0; i < static_cast<int>(std::size(kModeDefs)); ++i) {
+        const float bx = 76.0f + i * 50.5f;
+        const Gdiplus::RectF btnRect(bx, 6.0f, 48.5f, 40.0f);
+        const bool isActive = (i == activeIdx && request_.shape == CaptureShape::Rectangle);
+        const bool isHot = (i == hotModeButton_);
+        if (isActive || isHot) {
+          auto bp = CreateThemePath(btnRect, theme.buttonRadius, theme.chamfered);
+          if (isActive) {
+            Gdiplus::LinearGradientBrush sel(
+                Gdiplus::PointF(btnRect.X, btnRect.Y),
+                Gdiplus::PointF(btnRect.GetRight(), btnRect.GetBottom()),
+                theme.accentGradStart, theme.accentGradEnd);
+            g.FillPath(&sel, bp.get());
+            Gdiplus::Pen sb(theme.accentBorder, 1.0f);
+            g.DrawPath(&sb, bp.get());
+          } else {
+            Gdiplus::SolidBrush hov(theme.surfaceHover);
+            g.FillPath(&hov, bp.get());
+          }
+        }
+        const Gdiplus::Color fg = isActive ? theme.textOnAccent : theme.textPrimary;
+        const Gdiplus::Color sub = isActive ? theme.textOnAccent : theme.textSecondary;
+        DrawUiIcon(g, kModeDefs[i].icon,
+                   Gdiplus::RectF(bx + 17.5f, 10.5f, 13.5f, 13.5f), fg, 1.4f);
+        DrawTextPx(g, Tr(kModeDefs[i].labelId),
+                   Gdiplus::RectF(bx, 25.5f, 48.5f, 16.0f), 9.5f, sub);
+        wchar_t dStr[2]{kModeDefs[i].digit, L'\0'};
+        DrawTextPx(g, dStr, Gdiplus::RectF(bx + 36.0f, 7.5f, 10.0f, 10.0f),
+                   7.5f, isActive ? theme.textOnAccent : theme.textMuted,
+                   Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentCenter, MonoFontFamily());
+      }
+
+      // Compact "..." Tools Popover Button
+      Gdiplus::RectF moreF(484.0f, 8.0f, 30.0f, 36.0f);
+      if (toolsPopoverOpen_ || hotMoreButton_ || request_.shape != CaptureShape::Rectangle || rulerEnabled_) {
+        auto mp = CreateThemePath(moreF, theme.buttonRadius, theme.chamfered);
+        Gdiplus::SolidBrush mb(toolsPopoverOpen_ ? theme.surfaceActive : theme.surfaceHover);
+        g.FillPath(&mb, mp.get());
+      }
+      DrawUiIcon(g, UiIcon::More, Gdiplus::RectF(492.0f, 19.0f, 14.0f, 14.0f),
+                 (toolsPopoverOpen_ || rulerEnabled_ || request_.shape != CaptureShape::Rectangle)
+                     ? theme.textAccent : theme.textPrimary, 1.5f);
+
+      g.DrawLine(&divPen, 519.0f, 11.0f, 519.0f, 41.0f);
+
+      // Edit Stage Pill (E)
+      Gdiplus::RectF editF(524.0f, 7.0f, 68.0f, 38.0f);
+      auto ep = CreateThemePath(editF, theme.buttonRadius, theme.chamfered);
+      if (request_.editStage) {
+        Gdiplus::LinearGradientBrush ef(Gdiplus::PointF(editF.X, editF.Y),
+                                        Gdiplus::PointF(editF.GetRight(), editF.GetBottom()),
+                                        theme.accentGradStart, theme.accentGradEnd);
+        g.FillPath(&ef, ep.get());
+        Gdiplus::Pen eb(theme.accentBorder, 1.0f);
+        g.DrawPath(&eb, ep.get());
+      } else {
+        Gdiplus::SolidBrush ef(hotEditToggle_ ? theme.surfaceHover : theme.surfaceCard);
+        g.FillPath(&ef, ep.get());
+        Gdiplus::Pen eb(theme.borderSubtle, 1.0f);
+        g.DrawPath(&eb, ep.get());
+      }
+      const Gdiplus::Color editFg = request_.editStage ? theme.textOnAccent : theme.textPrimary;
+      DrawUiIcon(g, request_.editStage ? UiIcon::EditStage : UiIcon::QuickBolt,
+                 Gdiplus::RectF(531.0f, 12.0f, 12.0f, 12.0f), editFg, 1.4f);
+      DrawTextPx(g, Tr(request_.editStage ? StrId::EditStage : StrId::QuickStage),
+                 Gdiplus::RectF(544.0f, 9.0f, 45.0f, 18.0f), 10.0f, editFg,
+                 Gdiplus::FontStyleBold, Gdiplus::StringAlignmentNear);
+      DrawTextPx(g, L"E", Gdiplus::RectF(544.0f, 26.0f, 44.0f, 14.0f), 8.5f,
+                 request_.editStage ? theme.textOnAccent : theme.textMuted,
+                 Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentNear, MonoFontFamily());
+
+      // Save / Copy-Only Pill (Shift)
+      Gdiplus::RectF copyF(596.0f, 7.0f, 70.0f, 38.0f);
+      auto cp = CreateThemePath(copyF, theme.buttonRadius, theme.chamfered);
+      Gdiplus::SolidBrush cf(request_.temporary
+          ? theme.tempToggleFill
+          : (hotCopyToggle_ ? theme.surfaceHover : theme.surfaceCard));
+      g.FillPath(&cf, cp.get());
+      Gdiplus::Pen cb(request_.temporary ? theme.tempToggleBorder : theme.borderSubtle, 1.0f);
+      g.DrawPath(&cb, cp.get());
+      Gdiplus::SolidBrush dot(request_.temporary ? theme.statusDotActive : theme.statusDotNormal);
+      g.FillEllipse(&dot, 603.0f, 15.0f, 6.0f, 6.0f);
+      DrawTextPx(g, request_.temporary
+                    ? TrDual(L"Copy", L"仅复制")
+                    : TrDual(L"Save", L"保存"),
+                 Gdiplus::RectF(612.0f, 9.0f, 52.0f, 18.0f), 10.0f, theme.textPrimary,
+                 Gdiplus::FontStyleBold, Gdiplus::StringAlignmentNear);
+      DrawTextPx(g, L"Shift", Gdiplus::RectF(612.0f, 26.0f, 52.0f, 14.0f), 8.5f,
+                 theme.textMuted, Gdiplus::FontStyleRegular,
+                 Gdiplus::StringAlignmentNear, MonoFontFamily());
+
+      g.Restore(saveBar);
+
+      // 8b. Record Mode Format & FPS Quick Selector Pill
+      if (request_.mode == CaptureMode::Record && stage_ == Stage::Aiming) {
+        Gdiplus::RectF rpF(static_cast<float>(recordPill_.left), static_cast<float>(recordPill_.top),
+                           static_cast<float>(RectWidth(recordPill_)), static_cast<float>(RectHeight(recordPill_)));
+        auto rp = CreateThemePath(rpF, theme.buttonRadius * uiScale_, theme.chamfered);
+        Gdiplus::SolidBrush rBg(theme.bgGradientEnd);
+        g.FillPath(&rBg, rp.get());
+        Gdiplus::Pen rBd(theme.borderColor, 1.0f);
+        g.DrawPath(&rBd, rp.get());
+
+        auto drawRecOpt = [&](const RECT& r, std::wstring_view lbl, bool active, bool hot) {
+          Gdiplus::RectF rf(static_cast<float>(r.left), static_cast<float>(r.top),
+                            static_cast<float>(RectWidth(r)), static_cast<float>(RectHeight(r)));
+          auto p = CreateThemePath(rf, 6.0f * uiScale_, theme.chamfered);
+          Gdiplus::SolidBrush b(active ? theme.accentPrimary : (hot ? theme.surfaceHover : theme.surfaceInput));
+          g.FillPath(&b, p.get());
+          DrawTextPx(g, lbl, rf, 10.0f * uiScale_,
+                     active ? theme.textOnAccent : theme.textSecondary,
+                     active ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
+                     Gdiplus::StringAlignmentCenter, MonoFontFamily());
+        };
+        drawRecOpt(recordGifBtn_, L"GIF", recordFormat_ == RecordFormat::Gif, hotRecordBtn_ == 1);
+        drawRecOpt(recordMp4Btn_, L"MP4", recordFormat_ == RecordFormat::Mp4, hotRecordBtn_ == 2);
+        wchar_t fpsBuf[24]{};
+        swprintf_s(fpsBuf, L"%d FPS", recordFps_);
+        drawRecOpt(recordFpsBtn_, fpsBuf, false, hotRecordBtn_ == 3);
+      }
+
+      // 8c. Contextual Hint Pill (auto-hides as soon as dragging or editing starts)
+      if (stage_ == Stage::Aiming && !toolsPopoverOpen_) {
+        Gdiplus::RectF hF(static_cast<float>(hintPill_.left), static_cast<float>(hintPill_.top),
+                          static_cast<float>(RectWidth(hintPill_)), static_cast<float>(RectHeight(hintPill_)));
+        auto hp = CreateThemePath(hF, theme.buttonRadius * uiScale_, theme.chamfered);
+        Gdiplus::SolidBrush hBg(theme.bgGradientEnd);
+        g.FillPath(&hBg, hp.get());
+        Gdiplus::Pen hBd(WithAlpha(theme.borderColor, 72), 1.0f);
+        g.DrawPath(&hBd, hp.get());
+
+        std::wstring_view hintText;
+        if (request_.mode == CaptureMode::Scroll) {
+          hintText = TrDual(L"Click scrollable area or drag  ·  Wheel snap  ·  Esc cancel",
+                            L"点击滚动区或拖动框选  ·  滚轮切换层级  ·  Esc 取消");
+        } else if (request_.mode == CaptureMode::Record) {
+          hintText = TrDual(L"Drag region to start GIF/MP4 recording  ·  Esc cancel",
+                            L"拖动框选录制区域（支持 GIF / MP4）  ·  Esc 取消");
+        } else {
+          hintText = TrDual(L"Drag to capture  ·  Alt-hold Edit  ·  C Color  ·  M Ruler  ·  Wheel Snap",
+                            L"拖动即截  ·  按住 Alt 进标注  ·  C 取色  ·  M 标尺  ·  滚轮选元素");
+        }
+        DrawTextPx(g, hintText, hF, 10.5f * uiScale_, theme.textSecondary);
+      }
+
+      // 8d. Inline "..." Tools Popover
+      if (toolsPopoverOpen_) {
+        Gdiplus::RectF popF(static_cast<float>(toolsPopover_.left), static_cast<float>(toolsPopover_.top),
+                            static_cast<float>(RectWidth(toolsPopover_)), static_cast<float>(RectHeight(toolsPopover_)));
+        auto popPath = CreateThemePath(popF, theme.panelRadius * uiScale_, theme.chamfered);
+        Gdiplus::LinearGradientBrush popBg(
+            Gdiplus::PointF(popF.X, popF.Y), Gdiplus::PointF(popF.GetRight(), popF.GetBottom()),
+            theme.bgGradientStart, theme.bgGradientEnd);
+        g.FillPath(&popBg, popPath.get());
+        Gdiplus::Pen popBd(theme.borderColor, 1.0f);
+        g.DrawPath(&popBd, popPath.get());
+
+        struct PopDef { UiIcon icon; std::wstring_view label; std::wstring_view shortcut; bool checked; bool enabled; };
+        const PopDef popDefs[7] = {
+          {UiIcon::Freehand, Tr(StrId::ModeFreehand), L"", request_.shape == CaptureShape::Freehand, true},
+          {UiIcon::Ellipse,  Tr(StrId::ModeEllipse),  L"", request_.shape == CaptureShape::Ellipse,  true},
+          {UiIcon::Delay,    TrDual(L"Delay 3s", L"延时 3 秒"),  L"3s",  false, true},
+          {UiIcon::Delay,    TrDual(L"Delay 5s", L"延时 5 秒"),  L"5s",  false, true},
+          {UiIcon::Delay,    TrDual(L"Delay 10s", L"延时 10 秒"), L"10s", false, true},
+          {UiIcon::Repeat,   Tr(StrId::RepeatLast),   L"", false, hooks_.lastCaptureRect.has_value()},
+          {UiIcon::Ruler,    Tr(StrId::PixelRuler),   L"M", rulerEnabled_, true},
+        };
+
+        for (int i = 0; i < 7 && i < static_cast<int>(popoverItemRects_.size()); ++i) {
+          const RECT& r = popoverItemRects_[i];
+          Gdiplus::RectF rf(static_cast<float>(r.left), static_cast<float>(r.top),
+                            static_cast<float>(RectWidth(r)), static_cast<float>(RectHeight(r)));
+          if (i == hotPopoverItem_ && popDefs[i].enabled) {
+            auto ip = CreateThemePath(rf, theme.buttonRadius * uiScale_, theme.chamfered);
+            Gdiplus::SolidBrush ib(theme.surfaceHover);
+            g.FillPath(&ib, ip.get());
+          }
+          const Gdiplus::Color fg = popDefs[i].enabled
+              ? (popDefs[i].checked ? theme.textAccent : theme.textPrimary)
+              : theme.textMuted;
+          const float icSz = 14.0f * uiScale_;
+          DrawUiIcon(g, popDefs[i].checked ? UiIcon::Check : popDefs[i].icon,
+                     Gdiplus::RectF(rf.X + 8.0f * uiScale_, rf.Y + (rf.Height - icSz) * 0.5f, icSz, icSz),
+                     fg, 1.4f);
+          DrawTextPx(g, popDefs[i].label,
+                     Gdiplus::RectF(rf.X + 28.0f * uiScale_, rf.Y, rf.Width - 62.0f * uiScale_, rf.Height),
+                     11.5f * uiScale_, fg, Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentNear);
+          if (!popDefs[i].shortcut.empty()) {
+            DrawTextPx(g, popDefs[i].shortcut,
+                       Gdiplus::RectF(rf.GetRight() - 36.0f * uiScale_, rf.Y, 28.0f * uiScale_, rf.Height),
+                       9.5f * uiScale_, theme.textMuted, Gdiplus::FontStyleRegular,
+                       Gdiplus::StringAlignmentFar, MonoFontFamily());
+          }
+        }
+
+        // 16-Color History Palette Strip
+        if (!popoverItemRects_.empty()) {
+          const float palY = static_cast<float>(popoverItemRects_.back().bottom) + 4.0f * uiScale_;
+          DrawTextPx(g, Tr(StrId::ColorPalette),
+                     Gdiplus::RectF(popF.X + 12.0f * uiScale_, palY, popF.Width - 24.0f * uiScale_, 16.0f * uiScale_),
+                     9.5f * uiScale_, theme.textMuted, Gdiplus::FontStyleBold, Gdiplus::StringAlignmentNear);
+          if (colorHistory_.Empty()) {
+            DrawTextPx(g, TrDual(L"Press C to sample colors", L"按 C 取色将自动保存在此"),
+                       Gdiplus::RectF(popF.X + 12.0f * uiScale_, palY + 14.0f * uiScale_,
+                                      popF.Width - 24.0f * uiScale_, 16.0f * uiScale_),
+                       9.5f * uiScale_, theme.textMuted, Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentNear);
+          } else {
+            for (size_t i = 0; i < popoverSwatchRects_.size() && i < colorHistory_.Size(); ++i) {
+              const RECT& sr = popoverSwatchRects_[i];
+              Gdiplus::RectF sf(static_cast<float>(sr.left), static_cast<float>(sr.top),
+                                static_cast<float>(RectWidth(sr)), static_cast<float>(RectHeight(sr)));
+              Gdiplus::SolidBrush sb(FromColorRef(colorHistory_.Colors()[i]));
+              g.FillEllipse(&sb, sf);
+              Gdiplus::Pen rim(static_cast<int>(i) == hotPopoverSwatch_ ? theme.accentPrimary : theme.borderColor,
+                               static_cast<int>(i) == hotPopoverSwatch_ ? 2.0f : 1.0f);
+              g.DrawEllipse(&rim, sf);
+            }
+          }
+        }
+      }
+    }
+
+    // 9. Edit Stage Floating Glass Annotation Dock + Contextual Property Pill
+    if (stage_ == Stage::Editing) {
+      Gdiplus::RectF dockF(static_cast<float>(dockRect_.left), static_cast<float>(dockRect_.top),
+                           static_cast<float>(RectWidth(dockRect_)), static_cast<float>(RectHeight(dockRect_)));
+      auto dPath = CreateThemePath(dockF, theme.panelRadius * uiScale_, theme.chamfered);
+      Gdiplus::LinearGradientBrush dBg(
+          Gdiplus::PointF(dockF.X, dockF.Y), Gdiplus::PointF(dockF.GetRight(), dockF.GetBottom()),
+          theme.bgGradientStart, theme.bgGradientEnd);
+      g.FillPath(&dBg, dPath.get());
+      Gdiplus::Pen dBorder(theme.borderColor, 1.0f);
+      g.DrawPath(&dBorder, dPath.get());
+
+      // Drag grip dots
+      Gdiplus::SolidBrush gripBrush(theme.textMuted);
+      const float gx = static_cast<float>(dockGripRect_.left) + 3.0f * uiScale_;
+      const float gy = static_cast<float>(dockGripRect_.top) + 6.0f * uiScale_;
+      for (int row = 0; row < 3; ++row) {
+        g.FillEllipse(&gripBrush, gx, gy + row * 6.0f * uiScale_, 2.2f * uiScale_, 2.2f * uiScale_);
+        g.FillEllipse(&gripBrush, gx + 4.5f * uiScale_, gy + row * 6.0f * uiScale_, 2.2f * uiScale_, 2.2f * uiScale_);
+      }
+
+      auto isToolActive = [&](int id) {
+        switch (id) {
+          case DockSelect:      return activeTool_ == ToolKind::Select;
+          case DockPen:         return activeTool_ == ToolKind::Pen;
+          case DockHighlighter: return activeTool_ == ToolKind::Highlighter;
+          case DockArrow:       return IsArrowTool(activeTool_);
+          case DockLine:        return activeTool_ == ToolKind::Line;
+          case DockShape:       return IsShapeTool(activeTool_);
+          case DockText:        return IsTextTool(activeTool_);
+          case DockStep:        return activeTool_ == ToolKind::StepBadge;
+          case DockPrivacy:     return IsPrivacyTool(activeTool_);
+          case DockEraser:      return activeTool_ == ToolKind::Eraser;
+          default:              return false;
+        }
+      };
+
+      for (int i = 0; i < static_cast<int>(dockItems_.size()); ++i) {
+        const auto& it = dockItems_[i];
+        if (it.separatorBefore) {
+          const float sx = static_cast<float>(it.rect.left) - 4.5f * uiScale_;
+          Gdiplus::Pen sep(theme.borderSubtle, 1.0f);
+          g.DrawLine(&sep, sx, dockF.Y + 9.0f * uiScale_, sx, dockF.GetBottom() - 9.0f * uiScale_);
+        }
+
+        const bool toolActive = isToolActive(it.id);
+        const bool hot = (i == hotDockItem_);
+        const bool enabled = (it.id != DockUndo || annotations_.CanUndo()) &&
+                             (it.id != DockRedo || annotations_.CanRedo());
+
+        Gdiplus::RectF rf(static_cast<float>(it.rect.left), static_cast<float>(it.rect.top),
+                          static_cast<float>(RectWidth(it.rect)), static_cast<float>(RectHeight(it.rect)));
+        if (it.isPrimary || toolActive || (hot && enabled)) {
+          auto bp = CreateThemePath(rf, theme.buttonRadius * uiScale_, theme.chamfered);
+          if (it.isPrimary || toolActive) {
+            Gdiplus::LinearGradientBrush ab(
+                Gdiplus::PointF(rf.X, rf.Y), Gdiplus::PointF(rf.GetRight(), rf.GetBottom()),
+                theme.accentGradStart, theme.accentGradEnd);
+            g.FillPath(&ab, bp.get());
+            Gdiplus::Pen abd(theme.accentBorder, 1.0f);
+            g.DrawPath(&abd, bp.get());
+          } else {
+            Gdiplus::SolidBrush hb(theme.surfaceHover);
+            g.FillPath(&hb, bp.get());
+          }
+        }
+
+        const Gdiplus::Color fg = (it.isPrimary || toolActive)
+            ? theme.textOnAccent
+            : (enabled ? theme.textPrimary : theme.textMuted);
+
+        if (it.isPrimary) {
+          const float ic = 13.0f * uiScale_;
+          DrawUiIcon(g, it.icon,
+                     Gdiplus::RectF(rf.X + 7.0f * uiScale_, rf.Y + (rf.Height - ic) * 0.5f, ic, ic),
+                     fg, 1.5f);
+          DrawTextPx(g, Tr(StrId::ActionCopy),
+                     Gdiplus::RectF(rf.X + 22.0f * uiScale_, rf.Y, rf.Width - 25.0f * uiScale_, rf.Height),
+                     11.0f * uiScale_, fg, Gdiplus::FontStyleBold);
+        } else {
+          const float ic = 15.0f * uiScale_;
+          DrawUiIcon(g, it.icon,
+                     Gdiplus::RectF(rf.X + (rf.Width - ic) * 0.5f, rf.Y + (rf.Height - ic) * 0.5f, ic, ic),
+                     fg, 1.45f);
+        }
+      }
+
+      // Contextual Property Pill (36px)
+      if (!IsRectEmpty(&propPillRect_)) {
+        Gdiplus::RectF pf(static_cast<float>(propPillRect_.left), static_cast<float>(propPillRect_.top),
+                          static_cast<float>(RectWidth(propPillRect_)), static_cast<float>(RectHeight(propPillRect_)));
+        auto pPath = CreateThemePath(pf, theme.panelRadius * 0.8f * uiScale_, theme.chamfered);
+        Gdiplus::LinearGradientBrush pBg(
+            Gdiplus::PointF(pf.X, pf.Y), Gdiplus::PointF(pf.GetRight(), pf.GetBottom()),
+            theme.bgGradientStart, theme.bgGradientEnd);
+        g.FillPath(&pBg, pPath.get());
+        Gdiplus::Pen pBorder(theme.borderColor, 1.0f);
+        g.DrawPath(&pBorder, pPath.get());
+
+        for (int i = 0; i < static_cast<int>(propControls_.size()); ++i) {
+          const auto& pc = propControls_[i];
+          const bool hot = (i == hotPropControl_);
+          Gdiplus::RectF rf(static_cast<float>(pc.rect.left), static_cast<float>(pc.rect.top),
+                            static_cast<float>(RectWidth(pc.rect)), static_cast<float>(RectHeight(pc.rect)));
+          if (pc.isSwatch) {
+            const float pad = 2.0f * uiScale_;
+            Gdiplus::SolidBrush sb(FromColorRef(pc.swatch));
+            g.FillEllipse(&sb, rf.X + pad, rf.Y + pad, rf.Width - pad * 2.0f, rf.Height - pad * 2.0f);
+            Gdiplus::Pen rim(pc.active ? theme.accentPrimary : (hot ? theme.textPrimary : theme.borderColor),
+                             pc.active ? 2.2f : 1.0f);
+            g.DrawEllipse(&rim, rf.X + pad, rf.Y + pad, rf.Width - pad * 2.0f, rf.Height - pad * 2.0f);
+          } else if (pc.id == PropEyedropper) {
+            if (pc.active || hot) {
+              auto bp = CreateThemePath(rf, 6.0f * uiScale_, theme.chamfered);
+              Gdiplus::SolidBrush hb(pc.active ? theme.surfaceActive : theme.surfaceHover);
+              g.FillPath(&hb, bp.get());
+            }
+            const float ic = 14.0f * uiScale_;
+            DrawUiIcon(g, UiIcon::Eyedropper,
+                       Gdiplus::RectF(rf.X + (rf.Width - ic) * 0.5f, rf.Y + (rf.Height - ic) * 0.5f, ic, ic),
+                       pc.active ? theme.textAccent : theme.textPrimary, 1.4f);
+          } else if (pc.strokeDotSize > 0) {
+            if (pc.active || hot) {
+              auto bp = CreateThemePath(rf, 6.0f * uiScale_, theme.chamfered);
+              Gdiplus::SolidBrush hb(pc.active ? theme.surfaceActive : theme.surfaceHover);
+              g.FillPath(&hb, bp.get());
+            }
+            const float d = std::clamp(static_cast<float>(pc.strokeDotSize) + 2.5f, 4.5f, 13.0f) * uiScale_;
+            Gdiplus::SolidBrush db(pc.active ? theme.accentPrimary : theme.textPrimary);
+            g.FillEllipse(&db, rf.X + (rf.Width - d) * 0.5f, rf.Y + (rf.Height - d) * 0.5f, d, d);
+          } else {
+            auto bp = CreateThemePath(rf, 6.0f * uiScale_, theme.chamfered);
+            const bool isPii = (pc.id == PropAutoRedactPii);
+            Gdiplus::Color fill = pc.active
+                ? theme.surfaceActive
+                : (isPii ? Gdiplus::Color(hot ? 96 : 64, theme.semanticWarning.GetR(),
+                                          theme.semanticWarning.GetG(), theme.semanticWarning.GetB())
+                         : (hot ? theme.surfaceHover : theme.surfaceInput));
+            Gdiplus::SolidBrush fb(fill);
+            g.FillPath(&fb, bp.get());
+            Gdiplus::Pen bd(pc.active ? theme.accentBorder
+                            : (isPii ? theme.semanticWarning : theme.borderSubtle), 1.0f);
+            g.DrawPath(&bd, bp.get());
+            DrawTextPx(g, pc.label, rf, 10.0f * uiScale_,
+                       pc.active ? theme.textPrimary : (isPii ? theme.semanticWarning : theme.textSecondary),
+                       (pc.active || isPii) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular);
+          }
+        }
+      }
+
+      // Inline Edit Status Toast (e.g. Auto-Redact PII result)
+      if (!statusText_.empty() && GetTickCount64() < statusUntilMs_) {
+        const float sw = 210.0f * uiScale_, sh = 24.0f * uiScale_;
+        Gdiplus::RectF sf(dockF.X + (dockF.Width - sw) * 0.5f, dockF.Y - sh - 6.0f * uiScale_, sw, sh);
+        auto sp = CreateThemePath(sf, 8.0f * uiScale_, theme.chamfered);
+        Gdiplus::SolidBrush sb(theme.bgGradientStart);
+        g.FillPath(&sb, sp.get());
+        Gdiplus::Pen sbd(theme.semanticSuccess, 1.0f);
+        g.DrawPath(&sbd, sp.get());
+        DrawTextPx(g, statusText_, sf, 10.5f * uiScale_, theme.semanticSuccess, Gdiplus::FontStyleBold);
+      }
+
+      // Inline text typing caret hint
+      if (typingText_) {
+        const float cx = static_cast<float>(active.left + typingOriginImg_.x);
+        const float cy = static_cast<float>(active.top + typingOriginImg_.y);
+        Gdiplus::Pen caretPen(theme.accentPrimary, 2.0f);
+        g.DrawLine(&caretPen, cx, cy, cx, cy + style_.fontSize);
+      }
     }
   }
 
@@ -682,7 +2271,7 @@ void CaptureOverlay::Paint() {
 }
 
 LRESULT CALLBACK CaptureOverlay::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-  CaptureOverlay* self = reinterpret_cast<CaptureOverlay*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+  auto* self = reinterpret_cast<CaptureOverlay*>(GetWindowLongPtrW(window, GWLP_USERDATA));
   if (message == WM_NCCREATE) {
     self = static_cast<CaptureOverlay*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
     SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
@@ -701,24 +2290,30 @@ LRESULT CALLBACK CaptureOverlay::WindowProc(HWND window, UINT message, WPARAM wP
 LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
   POINT client{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
   POINT screen = ToScreenPoint(client);
+
   switch (message) {
     case WM_CAPTURECHANGED:
-      if (animatingRelease_) {
+      if (stage_ == Stage::Releasing) {
         Finish(pendingAction_);
         return 0;
       }
-      if (!finishing_ && reinterpret_cast<HWND>(lParam) != window_) {
+      if (!finishing_ && reinterpret_cast<HWND>(lParam) != window_ && stage_ != Stage::Editing) {
         PostMessageW(window_, WM_KEYDOWN, VK_ESCAPE, 0);
       }
       return 0;
     case WM_DISPLAYCHANGE:
       Finish(FinishAction::Cancel);
       return 0;
-    case kFinishFullscreenMessage: Finish(CurrentAction()); return 0;
-    case WM_ERASEBKGND: return 1;
-    case WM_PAINT: Paint(); return 0;
+    case kFinishImmediateMsg:
+      Finish(CurrentAction());
+      return 0;
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT:
+      Paint();
+      return 0;
     case WM_TIMER:
-      if (wParam == kReleaseTimerId && animatingRelease_) {
+      if (wParam == kReleaseTimerId && stage_ == Stage::Releasing) {
         const float duration = ReleaseDurationMs(CurrentTheme().style);
         if (static_cast<float>(GetTickCount64() - releaseStartMs_) >= duration) {
           Finish(pendingAction_);
@@ -728,80 +2323,913 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           InflateRect(&dirty, pad, pad);
           InvalidateRect(window_, &dirty, FALSE);
         }
+      } else if (wParam == kStatusTimerId) {
+        KillTimer(window_, kStatusTimerId);
+        statusText_.clear();
+        InvalidateClientRect(ComputeLoupeRect(), 10);
+        if (stage_ == Stage::Editing) InvalidateClientRect(dockRect_, 32);
+      } else if (wParam == kCaretTimerId && typingText_) {
+        InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 10);
       }
       return 0;
-    case WM_MOUSEMOVE: {
-      if (animatingRelease_) return 0;
-      cursorClient_ = client;
-      hasCursor_ = true;
-      const int nextButton = HitModeButton(client);
-      const bool nextToggle = HitCopyToggle(client);
-      if (nextButton != hotModeButton_ || nextToggle != hotCopyToggle_) {
-        hotModeButton_ = nextButton;
-        hotCopyToggle_ = nextToggle;
-        InvalidateRect(window_, &modeBar_, FALSE);
-      }
-      if (dragging_) {
-        selection_ = NormalizeRect(dragStart_, screen);
-        InvalidateRect(window_, nullptr, FALSE);
-      } else {
-        if (CurrentTheme().style == ThemeStyle::CyberHud) InvalidateRect(window_, nullptr, FALSE);
-        if (!HitModeBar(client)) UpdateHover(screen);
+
+    case WM_MOUSEWHEEL: {
+      if (stage_ == Stage::Aiming) {
+        const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        StepSnapDepth(delta > 0 ? 1 : -1);
       }
       return 0;
     }
-    case WM_LBUTTONDOWN:
-      if (animatingRelease_) return 0;
-      if (client.y >= modeBar_.bottom && client.y < modeBar_.bottom + static_cast<int>(34 * uiScale_) &&
-          client.x >= modeBar_.left + static_cast<int>(95 * uiScale_) &&
-          client.x < modeBar_.left + static_cast<int>(525 * uiScale_)) {
-        modeBarPressed_ = true;
+
+    case WM_MOUSEMOVE: {
+      if (stage_ == Stage::Releasing) return 0;
+      const POINT prevCursor = cursorClient_;
+      cursorClient_ = client;
+      hasCursor_ = true;
+
+      // Dirty-rect invalidation for Loupe
+      const RECT nextLoupe = ComputeLoupeRect();
+      if (!IsRectEmpty(&prevLoupeRect_)) InvalidateClientRect(prevLoupeRect_, 4);
+      if (!IsRectEmpty(&nextLoupe)) InvalidateClientRect(nextLoupe, 4);
+      prevLoupeRect_ = nextLoupe;
+
+      // Mode bar & popover hover states (dirty-rect only!)
+      const int nextBtn = HitModeButton(client);
+      const bool nextMore = HitMoreButton(client);
+      const bool nextEdit = HitEditToggle(client);
+      const bool nextCopy = HitCopyToggle(client);
+      if (nextBtn != hotModeButton_ || nextMore != hotMoreButton_ ||
+          nextEdit != hotEditToggle_ || nextCopy != hotCopyToggle_) {
+        hotModeButton_ = nextBtn;
+        hotMoreButton_ = nextMore;
+        hotEditToggle_ = nextEdit;
+        hotCopyToggle_ = nextCopy;
+        InvalidateClientRect(modeBar_, 4);
+      }
+      if (request_.mode == CaptureMode::Record && stage_ == Stage::Aiming) {
+        const int nextRec = HitRecordPill(client);
+        if (nextRec != hotRecordBtn_) {
+          hotRecordBtn_ = nextRec;
+          InvalidateClientRect(recordPill_, 4);
+        }
+      }
+      if (toolsPopoverOpen_) {
+        const int nextPop = HitToolsPopover(client);
+        const int nextSw = HitPopoverSwatch(client);
+        if (nextPop != hotPopoverItem_ || nextSw != hotPopoverSwatch_) {
+          hotPopoverItem_ = nextPop;
+          hotPopoverSwatch_ = nextSw;
+          InvalidateClientRect(toolsPopover_, 4);
+        }
+      }
+
+      if (stage_ == Stage::Dragging) {
+        const RECT prevSel = selection_;
+        if (request_.shape == CaptureShape::Freehand) {
+          if (lassoPoints_.empty() ||
+              std::abs(screen.x - lassoPoints_.back().x) + std::abs(screen.y - lassoPoints_.back().y) >= 3) {
+            lassoPoints_.push_back(screen);
+            selection_ = PolygonBoundingBox(lassoPoints_);
+            InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 14);
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 14);
+          }
+        } else if ((GetKeyState(VK_SPACE) & 0x8000) != 0) {
+          // Space-hold pans the selection smoothly
+          const int dx = screen.x - lastDragScreen_.x;
+          const int dy = screen.y - lastDragScreen_.y;
+          OffsetRect(&selection_, dx, dy);
+          dragStart_.x += dx;
+          dragStart_.y += dy;
+          InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 12);
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+        } else {
+          POINT endPt = screen;
+          if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            const int dx = endPt.x - dragStart_.x;
+            const int dy = endPt.y - dragStart_.y;
+            const int side = std::max(std::abs(dx), std::abs(dy));
+            endPt.x = dragStart_.x + (dx >= 0 ? side : -side);
+            endPt.y = dragStart_.y + (dy >= 0 ? side : -side);
+          }
+          selection_ = NormalizeRect(dragStart_, endPt);
+          InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 12);
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+        }
+        lastDragScreen_ = screen;
         return 0;
       }
-      if (HitModeBar(client)) {
-        modeBarPressed_ = true;
-        const int button = HitModeButton(client);
-        if (button >= 0) { SelectMode(kModes[button].mode); return 0; }
-        if (HitCopyToggle(client)) { ToggleTemporary(); return 0; }
+
+      if (stage_ == Stage::Editing) {
+        if (draggingDock_) {
+          const RECT oldDock = dockRect_;
+          const RECT oldProp = propPillRect_;
+          dockCustomPos_ = true;
+          dockOffset_ = POINT{client.x - dockDragAnchor_.x, client.y - dockDragAnchor_.y};
+          BuildEditDock();
+          InvalidateClientRect(oldDock, 6);
+          InvalidateClientRect(oldProp, 6);
+          InvalidateClientRect(dockRect_, 6);
+          InvalidateClientRect(propPillRect_, 6);
+          return 0;
+        }
+
+        if (dragSelHandle_ >= 0) {
+          const RECT prevSel = selection_;
+          const RECT oldDock = dockRect_;
+          const RECT oldProp = propPillRect_;
+          const int dx = screen.x - dragStart_.x;
+          const int dy = screen.y - dragStart_.y;
+          RECT r = dragSelInitial_;
+          if (dragSelHandle_ == 8) {
+            OffsetRect(&r, dx, dy);
+          } else {
+            if (dragSelHandle_ == 0 || dragSelHandle_ == 6 || dragSelHandle_ == 7) r.left += dx;
+            if (dragSelHandle_ == 2 || dragSelHandle_ == 3 || dragSelHandle_ == 4) r.right += dx;
+            if (dragSelHandle_ == 0 || dragSelHandle_ == 1 || dragSelHandle_ == 2) r.top += dy;
+            if (dragSelHandle_ == 4 || dragSelHandle_ == 5 || dragSelHandle_ == 6) r.bottom += dy;
+            r = NormalizeRect(POINT{r.left, r.top}, POINT{r.right, r.bottom});
+          }
+          RECT clipped{};
+          if (IntersectRect(&clipped, &r, &desktop_.bounds) && RectWidth(clipped) >= 8 && RectHeight(clipped) >= 8) {
+            selection_ = clipped;
+            RefreshEditBase();
+            BuildEditDock();
+          }
+          InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 14);
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 14);
+          InvalidateClientRect(oldDock, 6);
+          InvalidateClientRect(oldProp, 6);
+          InvalidateClientRect(dockRect_, 6);
+          InvalidateClientRect(propPillRect_, 6);
+          return 0;
+        }
+
+        if (erasingAnno_) {
+          const POINT imgPt = ScreenToImagePoint(screen);
+          if (const uint64_t hit = annotations_.HitTest(imgPt, 12)) {
+            annotations_.Remove(hit);
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+            InvalidateClientRect(dockRect_, 4);
+          }
+          return 0;
+        }
+
+        if (drawingAnno_ && activeAnnoId_ != 0) {
+          const POINT imgPt = ScreenToImagePoint(screen);
+          if (const auto* existing = annotations_.Find(activeAnnoId_)) {
+            AnnotationObject updated = *existing;
+            if (updated.kind == ToolKind::Pen || updated.kind == ToolKind::Highlighter) {
+              if (updated.points.empty() ||
+                  std::abs(imgPt.x - updated.points.back().x) + std::abs(imgPt.y - updated.points.back().y) >= 2) {
+                updated.points.push_back(imgPt);
+              }
+            } else if (IsArrowTool(updated.kind) || updated.kind == ToolKind::Line) {
+              POINT target = imgPt;
+              if ((GetKeyState(VK_SHIFT) & 0x8000) != 0 && !updated.points.empty()) {
+                const double dx = static_cast<double>(target.x - updated.points.front().x);
+                const double dy = static_cast<double>(target.y - updated.points.front().y);
+                const double len = std::hypot(dx, dy);
+                const double ang = std::round(std::atan2(dy, dx) / (3.14159265 / 4.0)) * (3.14159265 / 4.0);
+                target.x = updated.points.front().x + static_cast<LONG>(std::lround(std::cos(ang) * len));
+                target.y = updated.points.front().y + static_cast<LONG>(std::lround(std::sin(ang) * len));
+              }
+              if (updated.points.size() < 2) updated.points.resize(2, updated.points.front());
+              updated.points[1] = target;
+            } else {
+              POINT target = imgPt;
+              if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+                const int dx = target.x - annoDragStartImg_.x;
+                const int dy = target.y - annoDragStartImg_.y;
+                const int side = std::max(std::abs(dx), std::abs(dy));
+                target.x = annoDragStartImg_.x + (dx >= 0 ? side : -side);
+                target.y = annoDragStartImg_.y + (dy >= 0 ? side : -side);
+              }
+              updated.bounds = NormalizeRect(annoDragStartImg_, target);
+            }
+            annotations_.Update(activeAnnoId_, updated);
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          }
+          return 0;
+        }
+
+        if (dragAnnoHandle_ >= 0 && activeAnnoId_ != 0) {
+          const POINT imgPt = ScreenToImagePoint(screen);
+          const int dx = imgPt.x - annoDragStartImg_.x;
+          const int dy = imgPt.y - annoDragStartImg_.y;
+          if (dragAnnoHandle_ == 10) {
+            annotations_.Update(activeAnnoId_, annoInitial_);
+            annotations_.Move(activeAnnoId_, dx, dy);
+          } else if (dragAnnoHandle_ == 8 || dragAnnoHandle_ == 9) {
+            AnnotationObject updated = annoInitial_;
+            const size_t idx = (dragAnnoHandle_ == 8) ? 0 : (updated.points.size() - 1);
+            if (idx < updated.points.size()) {
+              updated.points[idx] = imgPt;
+              annotations_.Update(activeAnnoId_, updated);
+            }
+          } else {
+            RECT r = annoInitial_.bounds;
+            if (dragAnnoHandle_ == 0 || dragAnnoHandle_ == 6 || dragAnnoHandle_ == 7) r.left += dx;
+            if (dragAnnoHandle_ == 2 || dragAnnoHandle_ == 3 || dragAnnoHandle_ == 4) r.right += dx;
+            if (dragAnnoHandle_ == 0 || dragAnnoHandle_ == 1 || dragAnnoHandle_ == 2) r.top += dy;
+            if (dragAnnoHandle_ == 4 || dragAnnoHandle_ == 5 || dragAnnoHandle_ == 6) r.bottom += dy;
+            annotations_.Resize(activeAnnoId_, NormalizeRect(POINT{r.left, r.top}, POINT{r.right, r.bottom}));
+          }
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          return 0;
+        }
+
+        const int nextDock = HitDockButton(client);
+        if (nextDock != hotDockItem_) {
+          hotDockItem_ = nextDock;
+          InvalidateClientRect(dockRect_, 4);
+        }
+        const int nextProp = HitPropControl(client);
+        if (nextProp != hotPropControl_) {
+          hotPropControl_ = nextProp;
+          InvalidateClientRect(propPillRect_, 4);
+        }
         return 0;
       }
-      dragging_ = true;
-      dragStart_ = screen;
-      selection_ = RECT{screen.x, screen.y, screen.x, screen.y};
+
+      // Stage::Aiming dirty-rect updates
+      if (CurrentTheme().style == ThemeStyle::CyberHud) {
+        InvalidateCrosshair(prevCursor, cursorClient_);
+      }
+      if (rulerEnabled_) {
+        if (!IsRectEmpty(&prevRulerDirty_)) InvalidateClientRect(prevRulerDirty_, 8);
+        currentRuler_ = MeasurePixelEdges(desktop_.image, cursorClient_.x, cursorClient_.y, 26);
+        prevRulerDirty_ = ComputeRulerDirtyRect(currentRuler_);
+        InvalidateClientRect(prevRulerDirty_, 8);
+      }
+      if (!HitModeBar(client) && !toolsPopoverOpen_) {
+        UpdateHover(screen);
+      }
       return 0;
-    case WM_LBUTTONUP:
-      if (animatingRelease_) return 0;
-      if (modeBarPressed_) { modeBarPressed_ = false; return 0; }
-      if (dragging_) {
-        dragging_ = false;
-        selection_ = NormalizeRect(dragStart_, screen);
+    }
+
+    case WM_LBUTTONDOWN: {
+      if (stage_ == Stage::Releasing) return 0;
+
+      // Eyedropper mode in Edit Stage
+      if (eyedropperActive_) {
+        RgbColor rgb{};
+        if (SamplePixel(desktop_.image, client.x, client.y, &rgb)) {
+          style_.color = RGB(rgb.r, rgb.g, rgb.b);
+          style_.fillColor = style_.color;
+          colorHistory_.Add(style_.color);
+          const std::wstring fmt = FormatColor(rgb.r, rgb.g, rgb.b, colorFormat_);
+          if (hooks_.onColorPicked) hooks_.onColorPicked(style_.color, fmt);
+          if (annotations_.SelectedId() != 0) {
+            annotations_.SetStyle(annotations_.SelectedId(), style_);
+          }
+          ShowInlineStatus(fmt, 1100);
+        }
+        eyedropperActive_ = false;
+        BuildPropertyPill();
+        InvalidateClientRect(propPillRect_, 6);
+        InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+        return 0;
+      }
+
+      // Tools Popover click handling
+      if (toolsPopoverOpen_) {
+        const int swIdx = HitPopoverSwatch(client);
+        if (swIdx >= 0 && swIdx < static_cast<int>(colorHistory_.Size())) {
+          const COLORREF c = colorHistory_.Colors()[static_cast<size_t>(swIdx)];
+          const std::wstring txt = FormatColor(GetRValue(c), GetGValue(c), GetBValue(c), colorFormat_);
+          CopyTextToClipboard(window_, txt);
+          style_.color = c;
+          pickedColor_ = c;
+          pickedColorText_ = txt;
+          toolsPopoverOpen_ = false;
+          InvalidateClientRect(toolsPopover_, 6);
+          ShowInlineStatus(std::wstring(Tr(StrId::CopiedToast)) + L" " + txt, 1100);
+          return 0;
+        }
+        const int popIdx = HitToolsPopover(client);
+        if (popIdx >= 0) {
+          toolsPopoverOpen_ = false;
+          InvalidateClientRect(toolsPopover_, 6);
+          switch (popIdx) {
+            case PopFreehand:
+              request_.mode = CaptureMode::Freehand;
+              request_.shape = CaptureShape::Freehand;
+              InvalidateClientRect(modeBar_, 4);
+              break;
+            case PopEllipse:
+              request_.mode = CaptureMode::Ellipse;
+              request_.shape = CaptureShape::Ellipse;
+              InvalidateClientRect(modeBar_, 4);
+              break;
+            case PopDelay3:  StartInternalDelay(3);  return 0;
+            case PopDelay5:  StartInternalDelay(5);  return 0;
+            case PopDelay10: StartInternalDelay(10); return 0;
+            case PopRepeatLast:
+              if (hooks_.lastCaptureRect && IsUsefulRect(*hooks_.lastCaptureRect)) {
+                RECT clipped{};
+                if (IntersectRect(&clipped, &*hooks_.lastCaptureRect, &desktop_.bounds) && IsUsefulRect(clipped)) {
+                  selection_ = clipped;
+                  if (request_.editStage) EnterEditStage();
+                  else BeginReleaseAnimation(CurrentAction());
+                }
+              }
+              return 0;
+            case PopPixelRuler:
+              rulerEnabled_ = !rulerEnabled_;
+              if (rulerEnabled_) {
+                currentRuler_ = MeasurePixelEdges(desktop_.image, cursorClient_.x, cursorClient_.y, 26);
+                prevRulerDirty_ = ComputeRulerDirtyRect(currentRuler_);
+                InvalidateClientRect(prevRulerDirty_, 8);
+              } else {
+                InvalidateClientRect(prevRulerDirty_, 8);
+                prevRulerDirty_ = {};
+              }
+              InvalidateClientRect(modeBar_, 4);
+              break;
+          }
+          return 0;
+        }
+        if (!PtInRect(&toolsPopover_, client) && !HitMoreButton(client)) {
+          toolsPopoverOpen_ = false;
+          InvalidateClientRect(toolsPopover_, 6);
+        }
+      }
+
+      // Mode Bar clicks
+      if (HitModeBar(client)) {
+        uiPressed_ = true;
+        if (const int btn = HitModeButton(client); btn >= 0) {
+          SelectMode(kModeDefs[btn].mode);
+          return 0;
+        }
+        if (HitMoreButton(client)) {
+          toolsPopoverOpen_ = !toolsPopoverOpen_;
+          BuildToolsPopover();
+          InvalidateClientRect(modeBar_, 4);
+          InvalidateClientRect(toolsPopover_, 6);
+          return 0;
+        }
+        if (HitEditToggle(client)) {
+          ToggleEditStage();
+          return 0;
+        }
+        if (HitCopyToggle(client)) {
+          ToggleTemporary();
+          return 0;
+        }
+        return 0;
+      }
+
+      // Record format pill clicks
+      if (const int recHit = HitRecordPill(client); recHit > 0) {
+        uiPressed_ = true;
+        if (recHit == 1) {
+          recordFormat_ = RecordFormat::Gif;
+          recordFps_ = 15;
+        } else if (recHit == 2) {
+          recordFormat_ = RecordFormat::Mp4;
+          recordFps_ = 30;
+        } else if (recHit == 3) {
+          recordFps_ = (recordFormat_ == RecordFormat::Mp4)
+              ? (recordFps_ == 24 ? 30 : 24)
+              : (recordFps_ == 10 ? 15 : (recordFps_ == 15 ? 20 : 10));
+        }
+        InvalidateClientRect(recordPill_, 4);
+        return 0;
+      }
+
+      // Edit Stage clicks: Dock, Property Pill, Resize Handles, or Annotation Canvas
+      if (stage_ == Stage::Editing) {
+        if (typingText_) CommitInlineText(true);
+
+        if (HitDockGrip(client)) {
+          draggingDock_ = true;
+          dockDragAnchor_ = POINT{client.x - dockRect_.left, client.y - dockRect_.top};
+          return 0;
+        }
+        if (const int dIdx = HitDockButton(client); dIdx >= 0) {
+          uiPressed_ = true;
+          const int id = dockItems_[static_cast<size_t>(dIdx)].id;
+          const RECT oldProp = propPillRect_;
+          switch (id) {
+            case DockSelect:      activeTool_ = ToolKind::Select; break;
+            case DockPen:         activeTool_ = ToolKind::Pen; break;
+            case DockHighlighter: activeTool_ = ToolKind::Highlighter; break;
+            case DockArrow:       activeTool_ = lastArrowTool_; break;
+            case DockLine:        activeTool_ = ToolKind::Line; break;
+            case DockShape:       activeTool_ = lastShapeTool_; break;
+            case DockText:        activeTool_ = ToolKind::Text; break;
+            case DockStep:        activeTool_ = ToolKind::StepBadge; break;
+            case DockPrivacy:     activeTool_ = lastPrivacyTool_; break;
+            case DockEraser:      activeTool_ = ToolKind::Eraser; break;
+            case DockUndo:
+              if (annotations_.Undo()) InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+              break;
+            case DockRedo:
+              if (annotations_.Redo()) InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+              break;
+            case DockBeautify: BeginReleaseAnimation(FinishAction::Beautify); return 0;
+            case DockOcr:      BeginReleaseAnimation(FinishAction::Ocr); return 0;
+            case DockPin:      BeginReleaseAnimation(FinishAction::Pin); return 0;
+            case DockSave:     BeginReleaseAnimation(FinishAction::SaveAs); return 0;
+            case DockCopy:     BeginReleaseAnimation(request_.temporary ? FinishAction::CopyOnly : FinishAction::Commit); return 0;
+          }
+          BuildPropertyPill();
+          InvalidateClientRect(oldProp, 6);
+          InvalidateClientRect(dockRect_, 4);
+          InvalidateClientRect(propPillRect_, 6);
+          return 0;
+        }
+        if (const int pIdx = HitPropControl(client); pIdx >= 0) {
+          uiPressed_ = true;
+          const auto& pc = propControls_[static_cast<size_t>(pIdx)];
+          if (pc.isSwatch) {
+            style_.color = pc.swatch;
+            style_.fillColor = pc.swatch;
+            if (annotations_.SelectedId() != 0) annotations_.SetStyle(annotations_.SelectedId(), style_);
+          } else if (pc.id == PropEyedropper) {
+            eyedropperActive_ = !eyedropperActive_;
+          } else if (pc.id >= PropStrokeBase && pc.id < PropStrokeBase + 4) {
+            style_.strokeWidth = kStrokeWidths[pc.id - PropStrokeBase];
+            if (annotations_.SelectedId() != 0) annotations_.SetStyle(annotations_.SelectedId(), style_);
+          } else if (pc.id == PropArrowSingle) {
+            activeTool_ = lastArrowTool_ = ToolKind::Arrow;
+          } else if (pc.id == PropArrowDouble) {
+            activeTool_ = lastArrowTool_ = ToolKind::DoubleArrow;
+          } else if (pc.id == PropShapeRect) {
+            activeTool_ = lastShapeTool_ = ToolKind::Rect;
+          } else if (pc.id == PropShapeRound) {
+            activeTool_ = lastShapeTool_ = ToolKind::RoundRect;
+          } else if (pc.id == PropShapeEllipse) {
+            activeTool_ = lastShapeTool_ = ToolKind::Ellipse;
+          } else if (pc.id == PropShapeFill) {
+            style_.filled = !style_.filled;
+          } else if (pc.id == PropTextSize) {
+            style_.fontSize = (style_.fontSize < 20.0f) ? 22.0f
+                : (style_.fontSize < 28.0f ? 30.0f : (style_.fontSize < 38.0f ? 40.0f : 16.0f));
+          } else if (pc.id == PropTextBold) {
+            style_.bold = !style_.bold;
+          } else if (pc.id == PropTextBackdrop) {
+            const int next = (static_cast<int>(style_.textBackdrop) + 1) % 4;
+            style_.textBackdrop = static_cast<TextBackdropStyle>(next);
+          } else if (pc.id == PropStepStyle) {
+            style_.stepStyle = (style_.stepStyle == StepSequenceStyle::Numeric)
+                ? StepSequenceStyle::UpperAlpha : StepSequenceStyle::Numeric;
+          } else if (pc.id == PropStepReset) {
+            annotations_.ResetStepCounter(1);
+          } else if (pc.id == PropPrivMosaic) {
+            activeTool_ = lastPrivacyTool_ = ToolKind::Mosaic;
+          } else if (pc.id == PropPrivBlur) {
+            activeTool_ = lastPrivacyTool_ = ToolKind::GaussianBlur;
+          } else if (pc.id == PropPrivRedact) {
+            activeTool_ = lastPrivacyTool_ = ToolKind::SolidRedact;
+          } else if (pc.id == PropPrivSpotlight) {
+            activeTool_ = lastPrivacyTool_ = ToolKind::Spotlight;
+          } else if (pc.id == PropPrivStrength) {
+            style_.privacyStrength = (style_.privacyStrength <= 8) ? 12
+                : (style_.privacyStrength <= 14 ? 20 : 6);
+          } else if (pc.id == PropAutoRedactPii) {
+            RunAutoRedactPii();
+          }
+          BuildPropertyPill();
+          InvalidateClientRect(propPillRect_, 6);
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          return 0;
+        }
+
+        // Selection 8-handle resize
+        if (const int sh = HitSelectionHandle(client); sh >= 0) {
+          dragSelHandle_ = sh;
+          dragStart_ = screen;
+          dragSelInitial_ = selection_;
+          return 0;
+        }
+
+        const POINT imgPt = ScreenToImagePoint(screen);
+        const bool inSelection = PtInRect(&selection_, screen) != FALSE;
+
+        if (activeTool_ == ToolKind::Select) {
+          if (const uint64_t selId = annotations_.SelectedId()) {
+            const int h = annotations_.HitTestHandle(selId, imgPt, 10);
+            if (h >= 0) {
+              if (const auto* obj = annotations_.Find(selId)) {
+                activeAnnoId_ = selId;
+                dragAnnoHandle_ = h;
+                annoDragStartImg_ = imgPt;
+                annoInitial_ = *obj;
+                annotations_.BeginTransaction();
+                return 0;
+              }
+            }
+          }
+          if (const uint64_t hitId = annotations_.HitTest(imgPt, 10)) {
+            annotations_.Select(hitId);
+            if (const auto* obj = annotations_.Find(hitId)) {
+              activeAnnoId_ = hitId;
+              dragAnnoHandle_ = 10;
+              annoDragStartImg_ = imgPt;
+              annoInitial_ = *obj;
+              annotations_.BeginTransaction();
+            }
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+            return 0;
+          }
+          annotations_.ClearSelection();
+          if (inSelection) {
+            dragSelHandle_ = 8;  // Move entire selection
+            dragStart_ = screen;
+            dragSelInitial_ = selection_;
+          }
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          return 0;
+        }
+
+        if (!inSelection) return 0;
+
+        if (activeTool_ == ToolKind::Eraser) {
+          erasingAnno_ = true;
+          if (const uint64_t hit = annotations_.HitTest(imgPt, 12)) {
+            annotations_.Remove(hit);
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+            InvalidateClientRect(dockRect_, 4);
+          }
+          return 0;
+        }
+
+        if (activeTool_ == ToolKind::StepBadge) {
+          AnnotationObject obj;
+          obj.kind = ToolKind::StepBadge;
+          obj.style = style_;
+          obj.stepNumber = annotations_.NextStepNumber();
+          obj.bounds = RECT{imgPt.x - 14, imgPt.y - 14, imgPt.x + 14, imgPt.y + 14};
+          annotations_.Add(std::move(obj));
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          InvalidateClientRect(dockRect_, 4);
+          return 0;
+        }
+
+        if (IsTextTool(activeTool_)) {
+          typingText_ = true;
+          typingOriginImg_ = imgPt;
+          typingBuffer_.clear();
+          AnnotationObject obj;
+          obj.kind = activeTool_;
+          obj.style = style_;
+          obj.bounds = RECT{imgPt.x, imgPt.y, imgPt.x + 180, imgPt.y + static_cast<LONG>(style_.fontSize + 14)};
+          typingAnnoId_ = annotations_.Add(std::move(obj));
+          SetTimer(window_, kCaretTimerId, 500, nullptr);
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          return 0;
+        }
+
+        // Start drawing a stroke/arrow/line/shape/privacy object
+        AnnotationObject obj;
+        obj.kind = activeTool_;
+        obj.style = style_;
+        if (activeTool_ == ToolKind::Highlighter) {
+          obj.style.opacity = 110;
+          obj.style.strokeWidth = std::max(14.0f, style_.strokeWidth * 3.5f);
+        }
+        if (activeTool_ == ToolKind::Pen || activeTool_ == ToolKind::Highlighter) {
+          obj.points.push_back(imgPt);
+        } else if (IsArrowTool(activeTool_) || activeTool_ == ToolKind::Line) {
+          obj.points.push_back(imgPt);
+          obj.points.push_back(imgPt);
+        } else {
+          obj.bounds = RECT{imgPt.x, imgPt.y, imgPt.x + 1, imgPt.y + 1};
+        }
+        annotations_.BeginTransaction();
+        activeAnnoId_ = annotations_.Add(std::move(obj));
+        drawingAnno_ = true;
+        annoDragStartImg_ = imgPt;
+        InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+        return 0;
+      }
+
+      // Stage::Aiming -> start dragging
+      if (PtInRect(&hintPill_, client)) {
+        uiPressed_ = true;
+        return 0;
+      }
+      const RECT oldHint = hintPill_;
+      const RECT oldRec = recordPill_;
+      stage_ = Stage::Dragging;
+      dragStart_ = screen;
+      lastDragScreen_ = screen;
+      selection_ = RECT{screen.x, screen.y, screen.x, screen.y};
+      lassoPoints_.clear();
+      if (request_.shape == CaptureShape::Freehand) {
+        lassoPoints_.push_back(screen);
+      }
+      InvalidateClientRect(oldHint, 6);
+      InvalidateClientRect(oldRec, 6);
+      return 0;
+    }
+
+    case WM_LBUTTONUP: {
+      if (stage_ == Stage::Releasing) return 0;
+      if (uiPressed_) { uiPressed_ = false; return 0; }
+      if (draggingDock_) { draggingDock_ = false; return 0; }
+      if (dragSelHandle_ >= 0) { dragSelHandle_ = -1; return 0; }
+      if (erasingAnno_) { erasingAnno_ = false; return 0; }
+      if (drawingAnno_) {
+        drawingAnno_ = false;
+        activeAnnoId_ = 0;
+        annotations_.CommitTransaction();
+        InvalidateClientRect(dockRect_, 4);
+        return 0;
+      }
+      if (dragAnnoHandle_ >= 0) {
+        dragAnnoHandle_ = -1;
+        activeAnnoId_ = 0;
+        annotations_.CommitTransaction();
+        InvalidateClientRect(dockRect_, 4);
+        return 0;
+      }
+
+      if (stage_ == Stage::Dragging) {
+        if (request_.shape == CaptureShape::Freehand) {
+          if (lassoPoints_.size() >= 3) {
+            selection_ = PolygonBoundingBox(lassoPoints_);
+          } else {
+            selection_ = {};
+          }
+        } else if ((GetKeyState(VK_SPACE) & 0x8000) == 0) {
+          POINT endPt = screen;
+          if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            const int dx = endPt.x - dragStart_.x;
+            const int dy = endPt.y - dragStart_.y;
+            const int side = std::max(std::abs(dx), std::abs(dy));
+            endPt.x = dragStart_.x + (dx >= 0 ? side : -side);
+            endPt.y = dragStart_.y + (dy >= 0 ? side : -side);
+          }
+          selection_ = NormalizeRect(dragStart_, endPt);
+        }
+
         RECT clipped{};
         if (IntersectRect(&clipped, &selection_, &desktop_.bounds)) selection_ = clipped;
-        if (!IsUsefulRect(selection_) && IsUsefulRect(hover_)) selection_ = hover_;
+        if (!IsUsefulRect(selection_) && request_.shape != CaptureShape::Freehand && IsUsefulRect(hover_)) {
+          selection_ = hover_;
+        }
+
         if (IsUsefulRect(selection_)) {
+          const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
           const FinishAction action = CurrentAction();
-          if (action == FinishAction::Scroll) Finish(action);
-          else BeginReleaseAnimation(action);
+          const bool goEdit = (request_.editStage || altHeld) &&
+                              action != FinishAction::Scroll &&
+                              action != FinishAction::Record;
+          if (goEdit) {
+            EnterEditStage();
+          } else {
+            BeginReleaseAnimation(action);
+          }
         } else {
+          stage_ = Stage::Aiming;
+          lassoPoints_.clear();
           InvalidateRect(window_, nullptr, FALSE);
         }
       }
       return 0;
-    case WM_RBUTTONDOWN: Finish(FinishAction::Cancel); return 0;
-    case WM_KEYDOWN:
-      if (wParam == VK_ESCAPE) Finish(FinishAction::Cancel);
-      else if (!animatingRelease_ && wParam == VK_SHIFT && (lParam & (1LL << 30)) == 0) ToggleTemporary();
-      else if (!animatingRelease_ && wParam >= '1' && wParam <= '6') SelectMode(kModes[wParam - '1'].mode);
+    }
+
+    case WM_RBUTTONDOWN:
+      if (stage_ == Stage::Editing && activeTool_ != ToolKind::Select) {
+        activeTool_ = ToolKind::Select;
+        BuildPropertyPill();
+        InvalidateRect(window_, nullptr, FALSE);
+      } else {
+        Finish(FinishAction::Cancel);
+      }
       return 0;
+
+    case WM_CHAR: {
+      if (stage_ == Stage::Editing && typingText_) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch >= 0x20 && ch != 0x7F) {
+          typingBuffer_.push_back(ch);
+          if (typingAnnoId_ != 0) annotations_.SetText(typingAnnoId_, typingBuffer_);
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+        }
+      }
+      return 0;
+    }
+
+    case WM_KEYDOWN: {
+      if (stage_ == Stage::Releasing) return 0;
+
+      // Inline text entry keys
+      if (stage_ == Stage::Editing && typingText_) {
+        if (wParam == VK_ESCAPE) {
+          CommitInlineText(false);
+        } else if (wParam == VK_RETURN) {
+          if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            typingBuffer_.push_back(L'\n');
+            if (typingAnnoId_ != 0) annotations_.SetText(typingAnnoId_, typingBuffer_);
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          } else {
+            CommitInlineText(true);
+          }
+        } else if (wParam == VK_BACK && !typingBuffer_.empty()) {
+          typingBuffer_.pop_back();
+          if (typingAnnoId_ != 0) annotations_.SetText(typingAnnoId_, typingBuffer_);
+          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+        }
+        return 0;
+      }
+
+      const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+      const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      const bool firstPress = (lParam & (1LL << 30)) == 0;
+
+      if (wParam == VK_ESCAPE) {
+        if (toolsPopoverOpen_) {
+          toolsPopoverOpen_ = false;
+          InvalidateClientRect(toolsPopover_, 6);
+          return 0;
+        }
+        if (eyedropperActive_) {
+          eyedropperActive_ = false;
+          BuildPropertyPill();
+          InvalidateClientRect(propPillRect_, 6);
+          return 0;
+        }
+        // Two-step Esc in Edit Stage (#9)
+        if (stage_ == Stage::Editing && activeTool_ != ToolKind::Select) {
+          const RECT oldProp = propPillRect_;
+          activeTool_ = ToolKind::Select;
+          BuildPropertyPill();
+          InvalidateClientRect(oldProp, 6);
+          InvalidateClientRect(dockRect_, 4);
+          return 0;
+        }
+        Finish(FinishAction::Cancel);
+        return 0;
+      }
+
+      // Edit Stage hotkeys
+      if (stage_ == Stage::Editing) {
+        if (ctrl && wParam == 'Z') {
+          if (shift ? annotations_.Redo() : annotations_.Undo()) {
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+            InvalidateClientRect(dockRect_, 4);
+          }
+          return 0;
+        }
+        if (ctrl && wParam == 'Y') {
+          if (annotations_.Redo()) {
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+            InvalidateClientRect(dockRect_, 4);
+          }
+          return 0;
+        }
+        if (ctrl && wParam == 'S') { BeginReleaseAnimation(FinishAction::SaveAs); return 0; }
+        if ((ctrl && wParam == 'C') || wParam == VK_RETURN) {
+          BeginReleaseAnimation(request_.temporary ? FinishAction::CopyOnly : FinishAction::Commit);
+          return 0;
+        }
+        if (wParam == VK_DELETE || wParam == VK_BACK) {
+          if (const uint64_t selId = annotations_.SelectedId()) {
+            annotations_.Remove(selId);
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+            InvalidateClientRect(dockRect_, 4);
+          }
+          return 0;
+        }
+        // Arrow keys: 1px nudge / Shift+Arrow 10px nudge / Ctrl+Arrow 1px resize
+        if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN) {
+          const int step = shift ? 10 : 1;
+          const int dx = (wParam == VK_LEFT ? -step : (wParam == VK_RIGHT ? step : 0));
+          const int dy = (wParam == VK_UP ? -step : (wParam == VK_DOWN ? step : 0));
+          const RECT prevSel = selection_;
+          const RECT oldDock = dockRect_;
+          const RECT oldProp = propPillRect_;
+          RECT next = selection_;
+          if (ctrl) {
+            next.right = std::max(next.left + 8, next.right + dx);
+            next.bottom = std::max(next.top + 8, next.bottom + dy);
+          } else {
+            OffsetRect(&next, dx, dy);
+          }
+          RECT clipped{};
+          if (IntersectRect(&clipped, &next, &desktop_.bounds) && IsUsefulRect(clipped)) {
+            selection_ = clipped;
+            RefreshEditBase();
+            BuildEditDock();
+            InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 14);
+            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 14);
+            InvalidateClientRect(oldDock, 6);
+            InvalidateClientRect(oldProp, 6);
+            InvalidateClientRect(dockRect_, 6);
+            InvalidateClientRect(propPillRect_, 6);
+          }
+          return 0;
+        }
+
+        const RECT oldProp = propPillRect_;
+        bool toolChanged = true;
+        switch (wParam) {
+          case 'V': activeTool_ = ToolKind::Select; break;
+          case 'P': activeTool_ = ToolKind::Pen; break;
+          case 'H': activeTool_ = ToolKind::Highlighter; break;
+          case 'A': activeTool_ = lastArrowTool_; break;
+          case 'L': activeTool_ = ToolKind::Line; break;
+          case 'R': activeTool_ = lastShapeTool_; break;
+          case 'T': activeTool_ = ToolKind::Text; break;
+          case 'N': activeTool_ = ToolKind::StepBadge; break;
+          case 'M': activeTool_ = lastPrivacyTool_; break;
+          case 'X': activeTool_ = ToolKind::Eraser; break;
+          case 'B': BeginReleaseAnimation(FinishAction::Beautify); return 0;
+          case 'O': BeginReleaseAnimation(FinishAction::Ocr); return 0;
+          case 'F': BeginReleaseAnimation(FinishAction::Pin); return 0;
+          default:  toolChanged = false; break;
+        }
+        if (toolChanged) {
+          BuildPropertyPill();
+          InvalidateClientRect(oldProp, 6);
+          InvalidateClientRect(dockRect_, 4);
+          InvalidateClientRect(propPillRect_, 6);
+        }
+        return 0;
+      }
+
+      // Stage::Aiming hotkeys (conflict-free per #9)
+      if (stage_ == Stage::Aiming) {
+        if (wParam == VK_SHIFT && firstPress) {
+          ToggleTemporary();
+          shiftToggledThisHold_ = true;
+        } else if (wParam == 'E' && firstPress) {
+          ToggleEditStage();
+        } else if (wParam >= '1' && wParam <= '8') {
+          SelectMode(kModeDefs[wParam - '1'].mode);
+        } else if (wParam == 'C' && firstPress) {
+          if (shift) {
+            if (shiftToggledThisHold_) {
+              ToggleTemporary();
+              shiftToggledThisHold_ = false;
+            }
+            CycleColorFormat();
+          } else {
+            CopyLoupeColor();
+          }
+        } else if (wParam == VK_TAB && firstPress) {
+          CycleColorFormat();
+        } else if (wParam == 'M' && firstPress) {
+          rulerEnabled_ = !rulerEnabled_;
+          if (rulerEnabled_) {
+            currentRuler_ = MeasurePixelEdges(desktop_.image, cursorClient_.x, cursorClient_.y, 26);
+            prevRulerDirty_ = ComputeRulerDirtyRect(currentRuler_);
+            InvalidateClientRect(prevRulerDirty_, 8);
+          } else {
+            InvalidateClientRect(prevRulerDirty_, 8);
+            prevRulerDirty_ = {};
+          }
+          InvalidateClientRect(modeBar_, 4);
+        } else if (wParam == 'Z' && firstPress) {
+          InvalidateClientRect(prevLoupeRect_, 6);
+          showLoupe_ = !showLoupe_;
+          prevLoupeRect_ = ComputeLoupeRect();
+          InvalidateClientRect(prevLoupeRect_, 6);
+        } else if (wParam == VK_UP) {
+          StepSnapDepth(1);
+        } else if (wParam == VK_DOWN) {
+          StepSnapDepth(-1);
+        }
+      }
+      return 0;
+    }
+
+    case WM_KEYUP:
+      if (wParam == VK_SHIFT) shiftToggledThisHold_ = false;
+      return 0;
+
     case WM_SETCURSOR: {
       POINT cursor{};
       GetCursorPos(&cursor);
       ScreenToClient(window_, &cursor);
-      SetCursor(LoadCursorW(nullptr, HitModeBar(cursor) ? IDC_HAND : IDC_CROSS));
+      LPCWSTR cur = IDC_CROSS;
+      if (HitModeBar(cursor) || HitRecordPill(cursor) > 0 ||
+          (toolsPopoverOpen_ && PtInRect(&toolsPopover_, cursor)) ||
+          HitDockButton(cursor) >= 0 || HitPropControl(cursor) >= 0) {
+        cur = IDC_HAND;
+      } else if (HitDockGrip(cursor)) {
+        cur = IDC_SIZEALL;
+      } else if (stage_ == Stage::Editing) {
+        const int sh = HitSelectionHandle(cursor);
+        if (sh == 0 || sh == 4) cur = IDC_SIZENWSE;
+        else if (sh == 2 || sh == 6) cur = IDC_SIZENESW;
+        else if (sh == 1 || sh == 5) cur = IDC_SIZENS;
+        else if (sh == 3 || sh == 7) cur = IDC_SIZEWE;
+        else if (activeTool_ == ToolKind::Select) cur = IDC_ARROW;
+        else if (IsTextTool(activeTool_)) cur = IDC_IBEAM;
+      }
+      SetCursor(LoadCursorW(nullptr, cur));
       return TRUE;
     }
+
     case WM_NCDESTROY:
       KillTimer(window_, kReleaseTimerId);
+      KillTimer(window_, kStatusTimerId);
+      KillTimer(window_, kCaretTimerId);
       return DefWindowProcW(window_, message, wParam, lParam);
   }
   return DefWindowProcW(window_, message, wParam, lParam);

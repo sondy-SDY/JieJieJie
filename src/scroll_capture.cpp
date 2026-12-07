@@ -1,14 +1,24 @@
 #include "scroll_capture.h"
+#include "glass_ui.h"
+#include "i18n.h"
+#include "theme.h"
+
 #include <array>
 #include <cmath>
+#include <cstdio>
 
 namespace feather {
 namespace {
+
+constexpr wchar_t kScrollHudClass[] = L"FeatherShot.ScrollHud";
+constexpr UINT kScrollHudUpdateMsg = WM_APP + 91;
+constexpr UINT kScrollHudCloseMsg = WM_APP + 92;
 
 double RegionErrorShifted(const Image& a, int ay, const Image& b, int by,
                           int rows, int horizontalShift) {
   if (a.width != b.width || rows <= 0) return 255.0;
   const int xMargin = std::min(a.width / 10, 40) + std::abs(horizontalShift);
+  if (a.width - xMargin * 2 <= 0) return 255.0;
   const int xStep = std::max(2, (a.width - xMargin * 2) / 72);
   const int yStep = std::max(1, rows / 72);
   uint64_t difference = 0, samples = 0;
@@ -29,9 +39,6 @@ double RegionErrorShifted(const Image& a, int ay, const Image& b, int by,
 
 double RegionError(const Image& a, int ay, const Image& b, int by, int rows) {
   double best = 255.0;
-  // Browser scrollbars, fractional DPI and compositor rounding can move the
-  // content by one or two physical pixels between frames.  ShareX-style
-  // scrolling needs to tolerate that without blurring the output itself.
   for (int shift = -2; shift <= 2; ++shift) {
     best = std::min(best, RegionErrorShifted(a, ay, b, by, rows, shift));
   }
@@ -46,6 +53,8 @@ double WholeFrameError(const Image& a, const Image& b) {
 double RowError(const Image& a, int ay, const Image& b, int by) {
   if (a.width != b.width || ay < 0 || by < 0 || ay >= a.height || by >= b.height) return 255.0;
   const int margin = std::min(std::max(8, a.width / 20), a.width / 3);
+  const int usable = a.width - margin * 2 - 4;
+  if (usable <= 0) return 255.0;
   const int step = std::max(1, (a.width - margin * 2) / 180);
   double best = 255.0;
   for (int shift = -2; shift <= 2; ++shift) {
@@ -60,26 +69,147 @@ double RowError(const Image& a, int ay, const Image& b, int by) {
       difference += std::abs(int(ar[aOffset + 2]) - int(br[bOffset + 2]));
       samples += 3;
     }
-    if (samples) best = std::min(best, static_cast<double>(difference) / samples);
+    if (samples) {
+      const double shiftedErr = static_cast<double>(difference) / samples + 0.1 * std::abs(shift);
+      best = std::min(best, shiftedErr);
+    }
   }
   return best;
 }
 
-int DetectBottomChrome(const Image& result, const Image& next) {
-  const int limit = std::clamp(next.height / 3, 8, 180);
+bool HasChromeStructure(const Image& img, int startRow, int endRow, int adjacentRow) {
+  if (endRow - startRow < 4) return false;
+  const int sampleStep = std::max(1, (endRow - startRow) / 16);
+  for (int y = startRow + sampleStep; y < endRow; y += sampleStep) {
+    if (RowError(img, startRow, img, y) > 3.0) return true;
+  }
+  if (adjacentRow >= 0 && adjacentRow < img.height) {
+    const int edgeRow = (adjacentRow < startRow) ? startRow : (endRow - 1);
+    if (RowError(img, edgeRow, img, adjacentRow) > 5.0) return true;
+  }
+  return false;
+}
+
+int DetectStableTopChrome(const Image& previous, const Image& next) {
+  if (previous.empty() || next.empty() || previous.width != next.width) return 0;
+  const int limit = std::min({previous.height, next.height,
+                              std::clamp(next.height / 2, 8, 260)});
   int stableRows = 0;
-  int misses = 0;
-  for (int offset = 1; offset <= limit && offset <= result.height; ++offset) {
-    if (RowError(result, result.height - offset, next, next.height - offset) <= 5.0) {
-      stableRows = offset;
-      misses = 0;
-    } else if (++misses >= 2) {
+  for (int y = 0; y < limit; ++y) {
+    if (RowError(previous, y, next, y) <= 5.0) {
+      stableRows = y + 1;
+    } else {
       break;
     }
   }
-  if (stableRows >= 4) return stableRows;
-  return std::clamp(std::max(8, next.height / 10), 8,
-                    std::max(8, next.height / 3));
+  if (stableRows < 4) return 0;
+  if (!HasChromeStructure(previous, 0, stableRows, stableRows) ||
+      !HasChromeStructure(next, 0, stableRows, stableRows)) {
+    return 0;
+  }
+  return stableRows;
+}
+
+int DetectStableBottomChrome(const Image& previous, const Image& next) {
+  if (previous.empty() || next.empty() || previous.width != next.width) return 0;
+  const int limit = std::min({previous.height, next.height,
+                              std::clamp(next.height / 3, 8, 220)});
+  int stableRows = 0;
+  for (int offset = 1; offset <= limit; ++offset) {
+    if (RowError(previous, previous.height - offset, next, next.height - offset) <= 5.0) {
+      stableRows = offset;
+    } else {
+      break;
+    }
+  }
+  if (stableRows < 4) return 0;
+  const int prevStart = previous.height - stableRows;
+  const int nextStart = next.height - stableRows;
+  if (!HasChromeStructure(previous, prevStart, previous.height, prevStart - 1) ||
+      !HasChromeStructure(next, nextStart, next.height, nextStart - 1)) {
+    return 0;
+  }
+  return stableRows;
+}
+
+ScrollAppendMatch ScanScrollAppendWithBounds(const Image& result, const Image& next,
+                                             int stickyTop, int ignoreBottom,
+                                             int detectedBottom) {
+  ScrollAppendMatch best;
+  best.stickyTop = stickyTop;
+  best.stickyBottom = detectedBottom;
+
+  const int resultAnchor = result.height - ignoreBottom - 1;
+  const int scanBottom = next.height - ignoreBottom - 1;
+  if (resultAnchor < stickyTop || scanBottom < stickyTop) return best;
+
+  const int scrollableHeight = std::max(12, scanBottom - stickyTop + 1);
+  const int matchLimit = std::max(12, std::min(scrollableHeight, next.height / 2 + 32));
+
+  for (int nextY = scanBottom; nextY >= stickyTop; --nextY) {
+    int count = 0;
+    double error = 0.0;
+    int toleratedMisses = 0;
+    while (count < matchLimit &&
+           resultAnchor - count >= stickyTop &&
+           nextY - count >= stickyTop) {
+      const double rowError = RowError(result, resultAnchor - count, next, nextY - count);
+      if (rowError > 6.0) {
+        if (++toleratedMisses > std::max(1, count / 18)) break;
+        error += 12.0;
+      } else {
+        error += rowError;
+      }
+      ++count;
+    }
+    const double avgError = count ? (error / count) : 255.0;
+    if (count > best.matchedRows ||
+        (count == best.matchedRows && count > 0 && avgError < best.error - 1e-9)) {
+      best.previousTrim = ignoreBottom;
+      best.nextStart = nextY + 1;
+      best.matchedRows = count;
+      best.error = avgError;
+    }
+  }
+
+  const int minFromScrollable = std::clamp(scrollableHeight / 16, 6, 24);
+  const int minimumRows = std::min(minFromScrollable, std::clamp(next.height / 24, 6, 24));
+  best.reliable = best.matchedRows >= minimumRows &&
+                  best.nextStart > stickyTop &&
+                  best.nextStart < next.height - 2;
+  return best;
+}
+
+OverlapMatch FindVerticalOverlapInBands(const Image& result, int resultBottomTrim,
+                                        const Image& next, int nextTopTrim,
+                                        int nextBottomTrim) {
+  OverlapMatch best;
+  const int prevContentH = result.height - resultBottomTrim;
+  const int nextContentH = next.height - nextTopTrim - nextBottomTrim;
+  if (prevContentH <= 24 || nextContentH <= 24 || result.width != next.width) return best;
+
+  const int maxRows = std::min(prevContentH, nextContentH) - 8;
+  const int minRows = std::max(16, std::min(prevContentH, nextContentH) / 16);
+  if (maxRows <= minRows) return best;
+
+  const int coarseStep = std::max(2, (maxRows - minRows) / 120);
+  for (int rows = minRows; rows <= maxRows; rows += coarseStep) {
+    const double error = RegionError(result, prevContentH - rows, next, nextTopTrim, rows);
+    if (error < best.error - 0.05 || (std::abs(error - best.error) < 0.05 && rows > best.rows)) {
+      best = {rows, error, false};
+    }
+  }
+  const int from = std::max(minRows, best.rows - coarseStep * 2);
+  const int to = std::min(maxRows, best.rows + coarseStep * 2);
+  for (int rows = from; rows <= to; ++rows) {
+    const double error = RegionError(result, prevContentH - rows, next, nextTopTrim, rows);
+    if (error < best.error - 0.02 || (std::abs(error - best.error) < 0.02 && rows > best.rows)) {
+      best.rows = rows;
+      best.error = error;
+    }
+  }
+  best.reliable = best.error <= 14.0;
+  return best;
 }
 
 bool SendWheelStep(HWND target, int clicks) {
@@ -101,15 +231,19 @@ void ReverseWheelStep(int clicks) {
   SendInput(1, &input, sizeof(input));
 }
 
-Image CaptureSettled(const RECT& rect, int delayMs,
-                     const std::function<bool()>& shouldCancel) {
-  Sleep(static_cast<DWORD>(delayMs));
-  Image current = CaptureScreenRect(rect);
+Image CaptureSettled(const RECT& rect, int delayMs, bool includeCursor,
+                     const std::function<bool()>& shouldStop) {
+  const int chunks = std::max(1, delayMs / 30);
+  for (int i = 0; i < chunks; ++i) {
+    if (shouldStop && shouldStop()) return {};
+    Sleep(static_cast<DWORD>(delayMs / chunks));
+  }
+  Image current = CaptureScreenRect(rect, includeCursor);
   if (current.empty()) return {};
   for (int attempt = 0; attempt < 2; ++attempt) {
-    if (shouldCancel && shouldCancel()) break;
+    if (shouldStop && shouldStop()) break;
     Sleep(static_cast<DWORD>(std::clamp(delayMs / 4, 35, 120)));
-    Image next = CaptureScreenRect(rect);
+    Image next = CaptureScreenRect(rect, includeCursor);
     if (next.empty()) break;
     const bool settled = AreScrollFramesEquivalent(current, next);
     current = std::move(next);
@@ -140,19 +274,450 @@ BOOL CALLBACK FindUnderlyingWindow(HWND window, LPARAM raw) {
   return TRUE;
 }
 
+// ---------------------------------------------------------------------------
+// Scroll Capture v2 Docked Live Preview Strip + HUD (WDA_EXCLUDEFROMCAPTURE)
+// ---------------------------------------------------------------------------
+
+void DrawHudText(Gdiplus::Graphics& g, std::wstring_view text, const Gdiplus::RectF& box,
+                 float px, Gdiplus::Color color, Gdiplus::FontStyle style = Gdiplus::FontStyleRegular,
+                 Gdiplus::StringAlignment align = Gdiplus::StringAlignmentNear,
+                 const wchar_t* fontFamily = nullptr) {
+  Gdiplus::Font font(fontFamily ? fontFamily : UiFontFamily(), px, style, Gdiplus::UnitPixel);
+  Gdiplus::StringFormat fmt;
+  fmt.SetAlignment(align);
+  fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+  fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+  fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+  std::wstring s(text);
+  Gdiplus::SolidBrush brush(color);
+  g.DrawString(s.c_str(), static_cast<INT>(s.size()), &font, box, &fmt, &brush);
+}
+
+class ScrollHudController final {
+ public:
+  ScrollHudController(HINSTANCE instance, RECT captureRect, int maxFrames,
+                      std::atomic_bool& manualAssist, std::atomic_bool& stopRequested)
+      : instance_(instance ? instance : GetModuleHandleW(nullptr)),
+        captureRect_(captureRect),
+        maxFrames_(maxFrames),
+        manualAssist_(manualAssist),
+        stopRequested_(stopRequested) {}
+
+  ~ScrollHudController() { Close(); }
+
+  void Start() {
+    thread_ = std::thread([this] { ThreadMain(); });
+  }
+
+  void Update(const Image& stitched, int frameCount, int stickyTop, int stickyBottom) {
+    if (stitched.empty()) return;
+    // Build compact preview thumbnail of the tail of the stitched image.
+    constexpr int kThumbMaxW = 160;
+    constexpr int kThumbMaxH = 216;
+    const int srcH = stitched.height;
+    const int tailH = std::min(srcH, std::max(stitched.width * 2, 720));
+    const Image slice = (srcH > tailH)
+        ? CropImage(stitched, RECT{0, srcH - tailH, stitched.width, srcH})
+        : stitched;
+    const double scaleW = static_cast<double>(kThumbMaxW) / std::max(1, slice.width);
+    const double scaleH = static_cast<double>(kThumbMaxH) / std::max(1, slice.height);
+    const double s = std::min({1.0, scaleW, scaleH});
+    const int tw = std::max(1, static_cast<int>(std::lround(slice.width * s)));
+    const int th = std::max(1, static_cast<int>(std::lround(slice.height * s)));
+    Image thumb = ResizeImageBicubic(slice, tw, th);
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      preview_ = std::move(thumb);
+      frameCount_ = frameCount;
+      totalWidth_ = stitched.width;
+      totalHeight_ = stitched.height;
+      stickyTop_ = stickyTop;
+      stickyBottom_ = stickyBottom;
+    }
+    HWND w = hwnd_.load();
+    if (w && IsWindow(w)) PostMessageW(w, kScrollHudUpdateMsg, 0, 0);
+  }
+
+  void Close() {
+    closing_.store(true);
+    HWND w = hwnd_.load();
+    if (w && IsWindow(w)) PostMessageW(w, kScrollHudCloseMsg, 0, 0);
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  static constexpr int kLogicalW = 192;
+  static constexpr int kLogicalH = 368;
+
+  void ThreadMain() {
+    WNDCLASSEXW cls{sizeof(cls)};
+    cls.hInstance = instance_;
+    cls.lpfnWndProc = WindowProc;
+    cls.lpszClassName = kScrollHudClass;
+    cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassExW(&cls);
+
+    const POINT anchor{(captureRect_.left + captureRect_.right) / 2,
+                       (captureRect_.top + captureRect_.bottom) / 2};
+    HMONITOR mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    scale_ = static_cast<float>(EffectiveMonitorDpi(mon)) / 96.0f;
+
+    const int w = static_cast<int>(std::lround(kLogicalW * scale_));
+    const int h = static_cast<int>(std::lround(kLogicalH * scale_));
+    const int gap = static_cast<int>(std::lround(12.0f * scale_));
+
+    int x = captureRect_.right + gap;
+    if (x + w > mi.rcWork.right - 8) {
+      x = captureRect_.left - gap - w;
+    }
+    if (x < mi.rcWork.left + 8) {
+      x = mi.rcWork.right - w - 12;
+    }
+    int y = std::clamp(static_cast<int>(captureRect_.top),
+                       static_cast<int>(mi.rcWork.top + 8),
+                       std::max(static_cast<int>(mi.rcWork.top + 8),
+                                static_cast<int>(mi.rcWork.bottom - h - 8)));
+
+    const auto& theme = CurrentTheme();
+    layered_ = theme.chamfered || !IsWindows11OrLater();
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if (layered_) exStyle |= WS_EX_LAYERED;
+
+    HWND wnd = CreateWindowExW(exStyle, kScrollHudClass, kAppName, WS_POPUP,
+                               x, y, w, h, nullptr, nullptr, instance_, this);
+    if (!wnd) return;
+    hwnd_.store(wnd);
+
+    SetWindowExcludeFromCapture(wnd, true);
+    if (!layered_) {
+      ApplyWindowCornerPreference(wnd, WindowCornerStyle::Round);
+      ApplyWindowBackdrop(wnd, WindowBackdrop::Acrylic, !theme.isLight);
+    }
+
+    if (closing_.load()) {
+      DestroyWindow(wnd);
+      hwnd_.store(nullptr);
+      return;
+    }
+
+    ShowWindow(wnd, SW_SHOWNOACTIVATE);
+    Repaint(wnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+    hwnd_.store(nullptr);
+  }
+
+  RECT ManualBtnRect() const { return RECT{12, 290, kLogicalW - 12, 320}; }
+  RECT StopBtnRect() const { return RECT{12, 326, kLogicalW - 12, 356}; }
+
+  void DrawContent(Gdiplus::Graphics& g) {
+    const auto& theme = CurrentTheme();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    g.ScaleTransform(scale_, scale_);
+
+    const float w = static_cast<float>(kLogicalW);
+    const float h = static_cast<float>(kLogicalH);
+    auto panelPath = CreateThemePath(Gdiplus::RectF(0.5f, 0.5f, w - 1.0f, h - 1.0f),
+                                     theme.panelRadius, theme.chamfered);
+    Gdiplus::LinearGradientBrush bg(Gdiplus::PointF(0, 0), Gdiplus::PointF(w, h),
+                                    theme.bgGradientStart, theme.bgGradientEnd);
+    g.FillPath(&bg, panelPath.get());
+    Gdiplus::Pen border(theme.borderColor, 1.0f);
+    g.DrawPath(&border, panelPath.get());
+
+    const bool manual = manualAssist_.load();
+    // Header: Brand mark + title + live mode dot
+    DrawBrandMark(g, Gdiplus::RectF(12.0f, 10.0f, 20.0f, 20.0f), theme,
+                  manual ? theme.semanticWarning : theme.statusDotActive);
+    DrawHudText(g, TrDual(L"Scroll Capture", L"滚动长截图"),
+                Gdiplus::RectF(38.0f, 8.0f, 114.0f, 22.0f), 12.0f,
+                theme.textPrimary, Gdiplus::FontStyleBold);
+
+    // Mode pill badge
+    Gdiplus::RectF modeBadge(138.0f, 10.0f, 42.0f, 18.0f);
+    auto badgePath = CreateThemePath(modeBadge, 6.0f, theme.chamfered);
+    Gdiplus::Color badgeCol = manual ? theme.semanticWarning : theme.accentPrimary;
+    Gdiplus::SolidBrush badgeFill(Gdiplus::Color(48, badgeCol.GetR(), badgeCol.GetG(), badgeCol.GetB()));
+    g.FillPath(&badgeFill, badgePath.get());
+    DrawHudText(g, manual ? TrDual(L"MAN", L"手动") : TrDual(L"AUTO", L"自动"),
+                modeBadge, 9.0f, badgeCol, Gdiplus::FontStyleBold, Gdiplus::StringAlignmentCenter);
+
+    Image previewCopy;
+    int frameCount = 0, totalW = 0, totalH = 0, stTop = 0, stBot = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      previewCopy = preview_;
+      frameCount = frameCount_;
+      totalW = totalWidth_;
+      totalH = totalHeight_;
+      stTop = stickyTop_;
+      stBot = stickyBottom_;
+    }
+
+    // Stats row
+    wchar_t stats[96]{};
+    swprintf_s(stats, L"%d/%d · %d×%d", frameCount, maxFrames_, totalW, totalH);
+    DrawHudText(g, stats, Gdiplus::RectF(12.0f, 34.0f, w - 24.0f, 18.0f),
+                10.5f, theme.textSecondary, Gdiplus::FontStyleRegular,
+                Gdiplus::StringAlignmentNear, MonoFontFamily());
+
+    // Live-scrolling preview strip stage
+    const Gdiplus::RectF stage(12.0f, 56.0f, w - 24.0f, 224.0f);
+    auto stagePath = CreateThemePath(stage, 8.0f, theme.chamfered);
+    Gdiplus::SolidBrush stageFill(theme.surfaceInput);
+    g.FillPath(&stageFill, stagePath.get());
+    Gdiplus::Pen stageBorder(theme.borderSubtle, 1.0f);
+    g.DrawPath(&stageBorder, stagePath.get());
+
+    if (!previewCopy.empty()) {
+      const float availW = stage.Width - 8.0f;
+      const float availH = stage.Height - 8.0f;
+      const float s = std::min(availW / static_cast<float>(previewCopy.width),
+                               availH / static_cast<float>(previewCopy.height));
+      const float dw = previewCopy.width * s;
+      const float dh = previewCopy.height * s;
+      const float dx = stage.X + (stage.Width - dw) * 0.5f;
+      const float dy = stage.Y + (stage.Height - dh) * 0.5f;
+
+      Gdiplus::Bitmap bmp(previewCopy.width, previewCopy.height, previewCopy.stride(),
+                          PixelFormat32bppARGB, previewCopy.pixels.data());
+      g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+      g.DrawImage(&bmp, Gdiplus::RectF(dx, dy, dw, dh));
+    } else {
+      DrawHudText(g, TrDual(L"Capturing...", L"正在捕获首帧…"),
+                  stage, 10.5f, theme.textMuted, Gdiplus::FontStyleRegular,
+                  Gdiplus::StringAlignmentCenter);
+    }
+
+    if (stTop > 0 || stBot > 0) {
+      wchar_t trimInfo[64]{};
+      swprintf_s(trimInfo, IsChinese() ? L"去重顶%d/底%dpx" : L"Trim T:%d B:%d", stTop, stBot);
+      Gdiplus::RectF pill(stage.X + 6.0f, stage.GetBottom() - 22.0f, stage.Width - 12.0f, 18.0f);
+      auto pillPath = CreateThemePath(pill, 5.0f, theme.chamfered);
+      Gdiplus::SolidBrush pillFill(Gdiplus::Color(200, 12, 16, 28));
+      g.FillPath(&pillFill, pillPath.get());
+      DrawHudText(g, trimInfo, pill, 9.0f, theme.semanticSuccess,
+                  Gdiplus::FontStyleRegular, Gdiplus::StringAlignmentCenter, MonoFontFamily());
+    }
+
+    // Manual Assist Toggle Button
+    const RECT mRect = ManualBtnRect();
+    Gdiplus::RectF mBox(static_cast<float>(mRect.left), static_cast<float>(mRect.top),
+                        static_cast<float>(RectWidth(mRect)), static_cast<float>(RectHeight(mRect)));
+    auto mPath = CreateThemePath(mBox, theme.buttonRadius, theme.chamfered);
+    Gdiplus::Color mFill = manual
+        ? Gdiplus::Color(72, theme.semanticWarning.GetR(), theme.semanticWarning.GetG(), theme.semanticWarning.GetB())
+        : (hoverBtn_ == 1 ? theme.surfaceHover : theme.surfaceCard);
+    Gdiplus::SolidBrush mBrush(mFill);
+    g.FillPath(&mBrush, mPath.get());
+    Gdiplus::Pen mBorder(manual ? theme.semanticWarning : theme.borderColor, 1.0f);
+    g.DrawPath(&mBorder, mPath.get());
+    DrawHudText(g, manual
+                    ? TrDual(L"Switch to Auto Scroll", L"切换为自动滚动")
+                    : TrDual(L"Manual Scroll Assist", L"手动滚动辅助"),
+                mBox, 11.0f, theme.textPrimary, Gdiplus::FontStyleBold,
+                Gdiplus::StringAlignmentCenter);
+
+    // Stop & Finish Button
+    const RECT sRect = StopBtnRect();
+    Gdiplus::RectF sBox(static_cast<float>(sRect.left), static_cast<float>(sRect.top),
+                        static_cast<float>(RectWidth(sRect)), static_cast<float>(RectHeight(sRect)));
+    auto sPath = CreateThemePath(sBox, theme.buttonRadius, theme.chamfered);
+    Gdiplus::LinearGradientBrush sBrush(
+        Gdiplus::PointF(sBox.X, sBox.Y), Gdiplus::PointF(sBox.GetRight(), sBox.GetBottom()),
+        theme.accentGradStart, theme.accentGradEnd);
+    g.FillPath(&sBrush, sPath.get());
+    Gdiplus::Pen sBorder(theme.accentBorder, 1.0f);
+    g.DrawPath(&sBorder, sPath.get());
+    DrawHudText(g, TrDual(L"Stop & Finish (Esc)", L"停止并完成 (Esc)"),
+                sBox, 11.0f, theme.textOnAccent, Gdiplus::FontStyleBold,
+                Gdiplus::StringAlignmentCenter);
+  }
+
+  void Repaint(HWND wnd) {
+    if (!wnd || !IsWindow(wnd)) return;
+    if (layered_) {
+      RECT rc{};
+      GetWindowRect(wnd, &rc);
+      const int w = RectWidth(rc), h = RectHeight(rc);
+      if (w <= 0 || h <= 0) return;
+      BITMAPINFO bi{};
+      bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      bi.bmiHeader.biWidth = w;
+      bi.bmiHeader.biHeight = -h;
+      bi.bmiHeader.biPlanes = 1;
+      bi.bmiHeader.biBitCount = 32;
+      bi.bmiHeader.biCompression = BI_RGB;
+      void* bits = nullptr;
+      HDC screen = GetDC(nullptr);
+      HDC mem = CreateCompatibleDC(screen);
+      HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+      HGDIOBJ old = dib ? SelectObject(mem, dib) : nullptr;
+      if (dib && bits) {
+        std::memset(bits, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+        {
+          Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+          Gdiplus::Graphics g(&canvas);
+          DrawContent(g);
+        }
+        SIZE sz{w, h};
+        POINT src{0, 0};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(wnd, screen, nullptr, &sz, mem, &src, 0, &blend, ULW_ALPHA);
+      }
+      if (old) SelectObject(mem, old);
+      if (dib) DeleteObject(dib);
+      DeleteDC(mem);
+      ReleaseDC(nullptr, screen);
+    } else {
+      InvalidateRect(wnd, nullptr, FALSE);
+    }
+  }
+
+  POINT ToLogical(LPARAM lParam) const {
+    return POINT{static_cast<LONG>(std::lround(GET_X_LPARAM(lParam) / scale_)),
+                 static_cast<LONG>(std::lround(GET_Y_LPARAM(lParam) / scale_))};
+  }
+
+  int HitButton(POINT logical) const {
+    const RECT m = ManualBtnRect();
+    const RECT s = StopBtnRect();
+    if (PtInRect(&m, logical)) return 1;
+    if (PtInRect(&s, logical)) return 2;
+    return 0;
+  }
+
+  static LRESULT CALLBACK WindowProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<ScrollHudController*>(GetWindowLongPtrW(wnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+      self = static_cast<ScrollHudController*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+      SetWindowLongPtrW(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    if (!self) return DefWindowProcW(wnd, msg, wp, lp);
+    switch (msg) {
+      case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+      case WM_ERASEBKGND:
+        return 1;
+      case kScrollHudUpdateMsg:
+        self->Repaint(wnd);
+        return 0;
+      case kScrollHudCloseMsg:
+        DestroyWindow(wnd);
+        return 0;
+      case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(wnd, &ps);
+        RECT rc{};
+        GetClientRect(wnd, &rc);
+        const int w = RectWidth(rc), h = RectHeight(rc);
+        if (w > 0 && h > 0) {
+          HDC buf = CreateCompatibleDC(dc);
+          HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+          HGDIOBJ old = SelectObject(buf, bmp);
+          {
+            Gdiplus::Graphics g(buf);
+            self->DrawContent(g);
+          }
+          BitBlt(dc, 0, 0, w, h, buf, 0, 0, SRCCOPY);
+          SelectObject(buf, old);
+          DeleteObject(bmp);
+          DeleteDC(buf);
+        }
+        EndPaint(wnd, &ps);
+        return 0;
+      }
+      case WM_MOUSEMOVE: {
+        const int nextHover = self->HitButton(self->ToLogical(lp));
+        if (nextHover != self->hoverBtn_) {
+          self->hoverBtn_ = nextHover;
+          self->Repaint(wnd);
+        }
+        return 0;
+      }
+      case WM_LBUTTONDOWN: {
+        const int btn = self->HitButton(self->ToLogical(lp));
+        if (btn == 1) {
+          self->manualAssist_.store(!self->manualAssist_.load());
+          self->Repaint(wnd);
+        } else if (btn == 2) {
+          self->stopRequested_.store(true);
+        }
+        return 0;
+      }
+      case WM_SETCURSOR: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(wnd, &pt);
+        const POINT logical{static_cast<LONG>(std::lround(pt.x / self->scale_)),
+                            static_cast<LONG>(std::lround(pt.y / self->scale_))};
+        SetCursor(LoadCursorW(nullptr, self->HitButton(logical) ? IDC_HAND : IDC_ARROW));
+        return TRUE;
+      }
+      case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(wnd, msg, wp, lp);
+  }
+
+  HINSTANCE instance_{};
+  RECT captureRect_{};
+  int maxFrames_{50};
+  std::atomic_bool& manualAssist_;
+  std::atomic_bool& stopRequested_;
+  std::atomic<HWND> hwnd_{nullptr};
+  std::atomic_bool closing_{false};
+  std::thread thread_;
+
+  std::mutex mutex_;
+  Image preview_;
+  int frameCount_{0};
+  int totalWidth_{0};
+  int totalHeight_{0};
+  int stickyTop_{0};
+  int stickyBottom_{0};
+
+  float scale_{1.0f};
+  bool layered_{false};
+  int hoverBtn_{0};
+};
+
 }  // namespace
+
+StickyChrome DetectStickyChrome(const Image& previous, const Image& next) {
+  StickyChrome chrome;
+  if (previous.empty() || next.empty() || previous.width != next.width) return chrome;
+  if (previous.height == next.height && AreScrollFramesEquivalent(previous, next)) return chrome;
+
+  chrome.topRows = DetectStableTopChrome(previous, next);
+  chrome.bottomRows = DetectStableBottomChrome(previous, next);
+  const int maxCombined = std::max(0, next.height - 16);
+  if (chrome.topRows + chrome.bottomRows > maxCombined) {
+    if (chrome.topRows > maxCombined / 2) chrome.topRows = maxCombined / 2;
+    chrome.bottomRows = std::max(0, maxCombined - chrome.topRows);
+  }
+  return chrome;
+}
 
 OverlapMatch FindVerticalOverlap(const Image& previous, const Image& next) {
   OverlapMatch best;
   if (previous.empty() || next.empty() || previous.width != next.width) return best;
-  if (AreScrollFramesEquivalent(previous, next)) {
+  if (previous.height == next.height && AreScrollFramesEquivalent(previous, next)) {
     return {previous.height, 0.0, true};
   }
   const int maxRows = std::min(previous.height, next.height) - 12;
   const int minRows = std::max(24, std::min(previous.height, next.height) / 16);
   if (maxRows <= minRows) return best;
 
-  // Coarse scan, then refine around the best candidate. Larger overlaps win ties.
   const int coarseStep = std::max(2, (maxRows - minRows) / 120);
   for (int rows = minRows; rows <= maxRows; rows += coarseStep) {
     const double error = RegionError(previous, previous.height - rows, next, 0, rows);
@@ -196,48 +761,56 @@ Image StitchVertical(const std::vector<Image>& frames, const std::vector<int>& o
   return result;
 }
 
-ScrollAppendMatch FindScrollAppend(const Image& result, const Image& next) {
+ScrollAppendMatch FindScrollAppend(const Image& result, const Image& next,
+                                   int stickyTopHint, int stickyBottomHint) {
   ScrollAppendMatch best;
   if (result.empty() || next.empty() || result.width != next.width) return best;
   if (result.height == next.height && AreScrollFramesEquivalent(result, next)) {
-    return {0, next.height, next.height, 0.0, true};
+    return {0, next.height, next.height, 0.0, true, 0, 0};
   }
 
-  // Match a stable row near the bottom of the accumulated image against every
-  // candidate row in the new frame. Trimming the bottom band avoids sticky
-  // status bars and animated browser chrome without assuming a specific app.
-  const int ignoreBottom = DetectBottomChrome(result, next);
-  const int resultAnchor = result.height - ignoreBottom - 1;
-  const int scanBottom = next.height - ignoreBottom - 1;
-  const int matchLimit = std::max(12, next.height / 2);
-  for (int nextY = scanBottom; nextY >= 0; --nextY) {
-    int count = 0;
-    double error = 0.0;
-    int toleratedMisses = 0;
-    while (count < matchLimit && resultAnchor - count >= 0 && nextY - count >= 0) {
-      const double rowError = RowError(result, resultAnchor - count, next, nextY - count);
-      if (rowError > 6.0) {
-        if (++toleratedMisses > std::max(1, count / 18)) break;
-        error += 12.0;
-      } else {
-        error += rowError;
-      }
-      ++count;
-    }
-    if (count > best.matchedRows) {
-      best = {ignoreBottom, nextY + 1, count,
-              count ? error / count : 255.0, false};
-    }
+  int stickyTop = (stickyTopHint >= 0) ? stickyTopHint : DetectStableTopChrome(result, next);
+  int detectedBottom = (stickyBottomHint >= 0) ? stickyBottomHint : DetectStableBottomChrome(result, next);
+  stickyTop = std::clamp(stickyTop, 0, std::max(0, next.height / 2));
+  detectedBottom = std::clamp(detectedBottom, 0, std::max(0, next.height / 2));
+
+  // When no stable sticky footer was detected, try 0-trim first for exact full-height
+  // matching (e.g. sparse documents), then fall back to ignoring the bottom 10% band
+  // to handle dynamic/animated footers.
+  if (detectedBottom == 0) {
+    ScrollAppendMatch fullMatch = ScanScrollAppendWithBounds(result, next, stickyTop, 0, 0);
+    if (fullMatch.reliable && fullMatch.error <= 2.5) return fullMatch;
   }
-  const int minimumRows = std::clamp(next.height / 24, 6, 24);
-  best.reliable = best.matchedRows >= minimumRows && best.nextStart < next.height - 2;
+
+  int ignoreBottom = (detectedBottom >= 4)
+      ? detectedBottom
+      : std::clamp(std::max(8, next.height / 10), 8, std::max(8, next.height / 3));
+  if (stickyTop + ignoreBottom > next.height - 16) {
+    ignoreBottom = std::max(0, next.height - 16 - stickyTop);
+  }
+
+  best = ScanScrollAppendWithBounds(result, next, stickyTop, ignoreBottom, detectedBottom);
   if (best.reliable) return best;
 
-  // A classic top-to-bottom overlap remains useful for content without fixed
-  // chrome and for scaled/antialiased applications where exact rows drift.
-  const OverlapMatch overlap = FindVerticalOverlap(result, next);
-  if (overlap.reliable && overlap.rows < next.height - 2) {
-    return {0, overlap.rows, overlap.rows, overlap.error, true};
+  // Retry band-cropped overlap so sticky headers/footers are never duplicated even under jitter/AA drift.
+  const OverlapMatch midOverlap = FindVerticalOverlapInBands(result, detectedBottom, next, stickyTop, detectedBottom);
+  if (midOverlap.reliable && stickyTop + midOverlap.rows < next.height - detectedBottom - 2) {
+    return {detectedBottom, stickyTop + midOverlap.rows, midOverlap.rows,
+            midOverlap.error, true, stickyTop, detectedBottom};
+  }
+
+  // Fallback for pages with blank top margin that looked like a header on a tiny scroll step.
+  if (stickyTop > 0) {
+    ScrollAppendMatch noTop = ScanScrollAppendWithBounds(result, next, 0, ignoreBottom, detectedBottom);
+    if (noTop.reliable) return noTop;
+  }
+
+  // Final classic top-to-bottom overlap for frameless pages without sticky headers.
+  if (stickyTop == 0 && detectedBottom == 0) {
+    const OverlapMatch overlap = FindVerticalOverlap(result, next);
+    if (overlap.reliable && overlap.rows < next.height - 2) {
+      return {0, overlap.rows, overlap.rows, overlap.error, true, 0, 0};
+    }
   }
   return best;
 }
@@ -262,10 +835,6 @@ bool AreScrollFramesEquivalent(const Image& previous, const Image& next) {
       previous.height != next.height) return false;
   if (WholeFrameError(previous, next) >= 1.2) return false;
 
-  // A whole-frame average alone hides real scrolling on sparse pages: large
-  // white margins dilute a few changed text rows below the average threshold.
-  // Treat changes spread through several horizontal bands as motion, while
-  // still ignoring a small animated badge, caret or clock at the true bottom.
   constexpr int kBands = 12;
   std::array<bool, kBands> changedBands{};
   const int rowStep = std::max(1, previous.height / 360);
@@ -275,6 +844,64 @@ bool AreScrollFramesEquivalent(const Image& previous, const Image& next) {
     }
   }
   return std::count(changedBands.begin(), changedBands.end(), true) < 3;
+}
+
+ScrollStitcher::ScrollStitcher(int maxHeight) : maxHeight_(std::max(100, maxHeight)) {}
+
+void ScrollStitcher::Reset(int maxHeight) {
+  maxHeight_ = std::max(100, maxHeight);
+  result_ = {};
+  lastFrame_ = {};
+  frameCount_ = 0;
+  duplicatesSkipped_ = 0;
+  stickyTop_ = 0;
+  stickyBottom_ = 0;
+}
+
+ScrollFeedStatus ScrollStitcher::FeedFrame(const Image& frame) {
+  if (frame.empty()) return ScrollFeedStatus::Invalid;
+  if (frameCount_ == 0) {
+    result_ = frame;
+    lastFrame_ = frame;
+    frameCount_ = 1;
+    maxHeight_ = std::max(frame.height,
+        std::min(maxHeight_, 100000000 / std::max(1, frame.width)));
+    return ScrollFeedStatus::FirstFrame;
+  }
+
+  if (frame.width != lastFrame_.width || frame.height != lastFrame_.height) {
+    return ScrollFeedStatus::Invalid;
+  }
+
+  if (AreScrollFramesEquivalent(lastFrame_, frame)) {
+    ++duplicatesSkipped_;
+    return ScrollFeedStatus::Duplicate;
+  }
+
+  const StickyChrome chrome = DetectStickyChrome(lastFrame_, frame);
+  const int topHint = chrome.topRows;
+  const int bottomHint = chrome.bottomRows;
+
+  const ScrollAppendMatch match = FindScrollAppend(result_, frame, topHint, bottomHint);
+  if (!match.reliable) {
+    return ScrollFeedStatus::NoOverlap;
+  }
+
+  Image combined = AppendScrollFrame(result_, frame, match);
+  if (combined.empty() || combined.height <= result_.height + 2) {
+    ++duplicatesSkipped_;
+    return ScrollFeedStatus::Duplicate;
+  }
+  if (combined.height > maxHeight_) {
+    return ScrollFeedStatus::HeightLimitReached;
+  }
+
+  result_ = std::move(combined);
+  lastFrame_ = frame;
+  stickyTop_ = match.stickyTop;
+  stickyBottom_ = match.stickyBottom;
+  ++frameCount_;
+  return ScrollFeedStatus::Accepted;
 }
 
 std::optional<RECT> FindScrollableRegionAt(POINT screenPoint) {
@@ -317,15 +944,15 @@ std::optional<RECT> FindScrollableRegionAt(POINT screenPoint) {
   return best;
 }
 
-Image CaptureScrolling(const RECT& screenRect, const Config& config,
-                       const std::function<void(int, int)>& progress,
-                       const std::function<bool()>& shouldCancel) {
+Image CaptureScrollingV2(const RECT& screenRect, const Config& config,
+                         const ScrollCaptureOptions& options) {
   if (!IsUsefulRect(screenRect)) return {};
   const POINT originalCursor = [] { POINT p{}; GetCursorPos(&p); return p; }();
   struct CursorRestore {
     POINT point;
     ~CursorRestore() { SetCursorPos(point.x, point.y); }
   } restore{originalCursor};
+
   const POINT center{(screenRect.left + screenRect.right) / 2,
                      (screenRect.top + screenRect.bottom) / 2};
   SetCursorPos(center.x, center.y);
@@ -335,51 +962,116 @@ Image CaptureScrolling(const RECT& screenRect, const Config& config,
   }
   Sleep(static_cast<DWORD>(std::max(180, config.scrollDelayMs)));
 
-  Image previous = CaptureScreenRect(screenRect);
-  if (previous.empty()) return {};
-  Image result = previous;
-  const int maxHeight = std::max(previous.height,
-      std::min(60000, 100000000 / std::max(1, previous.width)));
-  int capturedFrames = 1;
-  int wheelClicks = config.scrollWheelClicks;
+  std::atomic_bool manualAssist{options.startManualAssist};
+  std::atomic_bool stopRequested{false};
+  const auto shouldStop = [&]() {
+    return stopRequested.load() ||
+           (options.shouldCancel && options.shouldCancel()) ||
+           ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
+  };
+
+  std::unique_ptr<ScrollHudController> hud;
+  if (options.showHud) {
+    hud = std::make_unique<ScrollHudController>(
+        options.instance, screenRect, config.scrollPages, manualAssist, stopRequested);
+    hud->Start();
+  }
+
+  ScrollStitcher stitcher(60000);
+  Image first = CaptureScreenRect(screenRect, options.includeCursor);
+  if (first.empty() || stitcher.FeedFrame(first) != ScrollFeedStatus::FirstFrame) {
+    if (hud) hud->Close();
+    return {};
+  }
+  if (hud) hud->Update(stitcher.Result(), stitcher.FrameCount(), 0, 0);
+
+  int wheelClicks = std::max(1, config.scrollWheelClicks);
   int unchangedAttempts = 0;
   int attempts = 0;
-  const int maxAttempts = config.scrollPages + 4;
+  const int maxAttempts = config.scrollPages + 6;
 
-  while (capturedFrames < config.scrollPages && result.height < maxHeight &&
-         attempts++ < maxAttempts) {
-    if ((shouldCancel && shouldCancel()) || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) break;
+  while (stitcher.FrameCount() < config.scrollPages && !shouldStop()) {
+    if (manualAssist.load()) {
+      // Manual Scroll Assist mode: user scrolls stubborn apps manually while JJJ polls & stitches live.
+      for (int slice = 0; slice < 4; ++slice) {
+        if (shouldStop() || !manualAssist.load()) break;
+        Sleep(30);
+      }
+      if (shouldStop() || !manualAssist.load()) continue;
+      Image next = CaptureScreenRect(screenRect, options.includeCursor);
+      if (next.empty()) continue;
+      const ScrollFeedStatus status = stitcher.FeedFrame(next);
+      if (status == ScrollFeedStatus::Accepted) {
+        if (hud) {
+          hud->Update(stitcher.Result(), stitcher.FrameCount(),
+                      stitcher.DetectedStickyTop(), stitcher.DetectedStickyBottom());
+        }
+        if (options.progress) {
+          options.progress(stitcher.FrameCount(), config.scrollPages,
+                           stitcher.Result().height, true);
+        }
+      } else if (status == ScrollFeedStatus::HeightLimitReached) {
+        break;
+      }
+      continue;
+    }
+
+    if (attempts++ >= maxAttempts) break;
     if (!SendWheelStep(target, wheelClicks)) break;
-    Image next = CaptureSettled(screenRect, config.scrollDelayMs, shouldCancel);
+    Image next = CaptureSettled(screenRect, config.scrollDelayMs, options.includeCursor, shouldStop);
     if (next.empty()) break;
-    if (AreScrollFramesEquivalent(previous, next)) {
-      // A wheel event can occasionally be ignored while focus settles. Require
-      // two unchanged attempts before treating the document as fully scrolled.
+
+    ScrollFeedStatus status = stitcher.FeedFrame(next);
+    if (status == ScrollFeedStatus::Duplicate) {
       if (++unchangedAttempts >= 2) break;
       continue;
     }
     unchangedAttempts = 0;
-    ScrollAppendMatch match = FindScrollAppend(result, next);
-    if (!match.reliable && wheelClicks > 1) {
-      // Large wheel steps can leave no overlap in compact lists.  Return to the
-      // last known position, halve the step, and retry before giving up.
+
+    if (status == ScrollFeedStatus::NoOverlap && wheelClicks > 1) {
       ReverseWheelStep(wheelClicks);
       Sleep(static_cast<DWORD>(config.scrollDelayMs));
       wheelClicks = std::max(1, wheelClicks / 2);
       if (!SendWheelStep(target, wheelClicks)) break;
-      next = CaptureSettled(screenRect, config.scrollDelayMs, shouldCancel);
-      if (next.empty() || AreScrollFramesEquivalent(previous, next)) break;
-      match = FindScrollAppend(result, next);
+      next = CaptureSettled(screenRect, config.scrollDelayMs, options.includeCursor, shouldStop);
+      if (next.empty()) break;
+      status = stitcher.FeedFrame(next);
     }
-    if (!match.reliable) break;
-    Image combined = AppendScrollFrame(result, next, match);
-    if (combined.empty() || combined.height <= result.height + 2 || combined.height > maxHeight) break;
-    result = std::move(combined);
-    previous = std::move(next);
-    ++capturedFrames;
-    if (progress) progress(capturedFrames, config.scrollPages);
+
+    if (status == ScrollFeedStatus::Accepted) {
+      if (hud) {
+        hud->Update(stitcher.Result(), stitcher.FrameCount(),
+                    stitcher.DetectedStickyTop(), stitcher.DetectedStickyBottom());
+      }
+      if (options.progress) {
+        options.progress(stitcher.FrameCount(), config.scrollPages,
+                         stitcher.Result().height, false);
+      }
+    } else if (status == ScrollFeedStatus::HeightLimitReached ||
+               status == ScrollFeedStatus::NoOverlap ||
+               status == ScrollFeedStatus::Invalid) {
+      break;
+    }
   }
-  return capturedFrames > 1 ? result : Image{};
+
+  if (hud) hud->Close();
+  return stitcher.FrameCount() > 1 ? stitcher.Result() : Image{};
+}
+
+Image CaptureScrolling(const RECT& screenRect, const Config& config,
+                       const std::function<void(int, int)>& progress,
+                       const std::function<bool()>& shouldCancel) {
+  ScrollCaptureOptions options;
+  options.instance = GetModuleHandleW(nullptr);
+  options.showHud = true;
+  options.includeCursor = config.showCursor;
+  options.shouldCancel = shouldCancel;
+  if (progress) {
+    options.progress = [progress](int frame, int maxFrames, int, bool) {
+      progress(frame, maxFrames);
+    };
+  }
+  return CaptureScrollingV2(screenRect, config, options);
 }
 
 }  // namespace feather

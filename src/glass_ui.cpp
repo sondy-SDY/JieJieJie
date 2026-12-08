@@ -199,9 +199,10 @@ void ComputeMenuLayout(GlassMenuState& state) {
     maxShortcutChars = std::max(maxShortcutChars, static_cast<int>(item.shortcut.size()));
     if (!item.children.empty()) anySubmenu = true;
   }
-  const int estimated = 64 + maxLabelChars * 7 + (maxShortcutChars > 0 ? maxShortcutChars * 7 + 20 : 0) +
+  const int shortcutPx = maxShortcutChars > 0 ? std::max(104, maxShortcutChars * 8 + 16) : 0;
+  const int estimated = 64 + maxLabelChars * 7 + (shortcutPx > 0 ? shortcutPx + 12 : 0) +
                         (anySubmenu ? 16 : 0);
-  state.logicalWidth = std::clamp(std::max(state.options.minWidth, estimated), 210, 360);
+  state.logicalWidth = std::clamp(std::max(state.options.minWidth, estimated), 210, 390);
 
   state.hitRects.clear();
   int y = state.headerHeight;
@@ -300,7 +301,7 @@ void DrawGlassMenuContent(GlassMenuState& state, Gdiplus::Graphics& graphics) {
     }
 
     const float rightReserve = !item.children.empty() ? 24.0f
-        : (item.shortcut.empty() ? 12.0f : 104.0f);
+        : (item.shortcut.empty() ? 12.0f : 134.0f);
     const Gdiplus::Color labelColor = item.enabled ? theme.textPrimary : theme.textMuted;
     DrawTextPx(graphics, item.label,
                Gdiplus::RectF(static_cast<float>(r.left + 33), static_cast<float>(r.top),
@@ -315,8 +316,8 @@ void DrawGlassMenuContent(GlassMenuState& state, Gdiplus::Graphics& graphics) {
       DrawUiIcon(graphics, UiIcon::ChevronRight, chev, theme.textMuted, 1.4f);
     } else if (!item.shortcut.empty()) {
       DrawTextPx(graphics, item.shortcut,
-                 Gdiplus::RectF(static_cast<float>(r.right - 108), static_cast<float>(r.top),
-                                98.0f, static_cast<float>(kMenuRowHeight)),
+                 Gdiplus::RectF(static_cast<float>(r.right - 138), static_cast<float>(r.top),
+                                128.0f, static_cast<float>(kMenuRowHeight)),
                  10.5f, theme.textMuted, Gdiplus::FontStyleRegular,
                  Gdiplus::StringAlignmentFar, MonoFontFamily());
     }

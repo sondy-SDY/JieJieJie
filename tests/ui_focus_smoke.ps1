@@ -1,18 +1,29 @@
-param()
+param(
+    [string]$ScreenshotDir = "",
+    [string]$ExePath = ""
+)
 
 $ErrorActionPreference = "Stop"
-$ProductName = "$([char]0x6377)$([char]0x622A)$([char]0x6840)"
+
+if (-not [string]::IsNullOrWhiteSpace($ScreenshotDir)) {
+    New-Item -ItemType Directory -Force $ScreenshotDir | Out-Null
+}
+
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -TypeDefinition @'
+if (-not ("JjjFocusSmoke" -as [type])) {
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
-public static class JieJieJieFocusSmoke {
+public static class JjjFocusSmoke {
     [DllImport("user32.dll")]
     public static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindow(string className, string windowName);
+    public static IntPtr FindByClass(string className) { return FindWindow(className, null); }
+    [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr window, uint message, uint wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
@@ -29,6 +40,8 @@ public static class JieJieJieFocusSmoke {
     public static extern bool BringWindowToTop(IntPtr window);
     [DllImport("kernel32.dll")]
     public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
     public static bool ForceForeground(IntPtr window) {
         IntPtr foreground = GetForegroundWindow();
@@ -48,10 +61,13 @@ public static class JieJieJieFocusSmoke {
     }
 }
 '@
+}
+
+[void][JjjFocusSmoke]::SetProcessDpiAwarenessContext([IntPtr](-4))
 
 function Send-Key([byte]$VirtualKey) {
-    [JieJieJieFocusSmoke]::keybd_event($VirtualKey, 0, 0, [UIntPtr]::Zero)
-    [JieJieJieFocusSmoke]::keybd_event($VirtualKey, 0, 2, [UIntPtr]::Zero)
+    [JjjFocusSmoke]::keybd_event($VirtualKey, 0, 0, [UIntPtr]::Zero)
+    [JjjFocusSmoke]::keybd_event($VirtualKey, 0, 2, [UIntPtr]::Zero)
 }
 
 function Pump-Ui([int]$Milliseconds) {
@@ -62,13 +78,21 @@ function Pump-Ui([int]$Milliseconds) {
     }
 }
 
-if (-not (Get-Process $ProductName -ErrorAction SilentlyContinue)) {
-    throw "捷截桀 must be running before this interactive smoke test."
+function Wait-ForClass([string]$ClassName, [int]$TimeoutMs = 3000) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        [System.Windows.Forms.Application]::DoEvents()
+        $hwnd = [JjjFocusSmoke]::FindByClass($ClassName)
+        if ($hwnd -ne [IntPtr]::Zero) { return $hwnd }
+        Start-Sleep -Milliseconds 25
+    }
+    return [IntPtr]::Zero
 }
 
+$launchedProc = $null
 $escapeReachedFixture = $false
 $fixture = [System.Windows.Forms.Form]::new()
-$fixture.Text = "JieJieJie foreground fixture"
+$fixture.Text = "JJJ foreground focus fixture"
 $fixture.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $fixture.Location = [System.Drawing.Point]::new(240, 220)
 $fixture.ClientSize = [System.Drawing.Size]::new(520, 260)
@@ -80,48 +104,74 @@ $fixture.Add_KeyDown({
 })
 
 try {
+    if (-not (Get-Process -Name "JJJ" -ErrorAction SilentlyContinue)) {
+        if (-not [string]::IsNullOrWhiteSpace($ExePath) -and (Test-Path $ExePath)) {
+            $launchedProc = Start-Process -FilePath $ExePath -ArgumentList "--background" -PassThru
+            if ((Wait-ForClass "FeatherShot.MessageWindow" 5000) -eq [IntPtr]::Zero) {
+                throw "Launched JJJ.exe did not create FeatherShot.MessageWindow."
+            }
+            Start-Sleep -Milliseconds 300
+        } else {
+            throw "JJJ.exe must be running before this interactive smoke test (or pass -ExePath)."
+        }
+    }
+
     $fixture.Show()
     Pump-Ui 200
-    [void][JieJieJieFocusSmoke]::ForceForeground($fixture.Handle)
+    [void][JjjFocusSmoke]::ForceForeground($fixture.Handle)
     Pump-Ui 150
-    if ([JieJieJieFocusSmoke]::GetForegroundWindow() -ne $fixture.Handle) {
+    if ([JjjFocusSmoke]::GetForegroundWindow() -ne $fixture.Handle) {
         throw "The test fixture could not become the foreground window."
     }
 
     Send-Key 0x2C # VK_SNAPSHOT
-    Pump-Ui 1400
-    $overlay = [JieJieJieFocusSmoke]::FindWindow("FeatherShot.CaptureOverlay", $ProductName)
+    $overlay = Wait-ForClass "FeatherShot.CaptureOverlay" 2500
     if ($overlay -eq [IntPtr]::Zero) {
         throw "PrtSc did not create the capture overlay."
     }
-    if ([JieJieJieFocusSmoke]::GetForegroundWindow() -ne $overlay) {
+    Pump-Ui 200
+    if ([JjjFocusSmoke]::GetForegroundWindow() -ne $overlay) {
         throw "Capture overlay was shown but did not become the foreground window."
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ScreenshotDir)) {
+        $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        $bmp = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+        $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $gfx.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bounds.Size)
+            $bmp.Save((Join-Path $ScreenshotDir "focus-overlay.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+        } finally {
+            $gfx.Dispose()
+            $bmp.Dispose()
+        }
     }
 
     Send-Key 0x1B # VK_ESCAPE
     Pump-Ui 350
-    if ([JieJieJieFocusSmoke]::FindWindow("FeatherShot.CaptureOverlay", $ProductName) -ne [IntPtr]::Zero) {
+    if ([JjjFocusSmoke]::FindByClass("FeatherShot.CaptureOverlay") -ne [IntPtr]::Zero) {
         throw "A real Esc key press did not close the capture overlay."
     }
     if ($escapeReachedFixture) {
-        throw "Esc leaked through to the page behind the capture overlay."
+        throw "Esc leaked through to the window behind the capture overlay."
     }
 } finally {
-    $overlay = [JieJieJieFocusSmoke]::FindWindow("FeatherShot.CaptureOverlay", $ProductName)
+    $overlay = [JjjFocusSmoke]::FindByClass("FeatherShot.CaptureOverlay")
     if ($overlay -ne [IntPtr]::Zero) {
-        # Use a posted Esc only for cleanup so a failed assertion does not leave the desktop blocked.
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class JieJieJieFocusCleanup {
-    [DllImport("user32.dll")]
-    public static extern bool PostMessage(IntPtr window, uint message, uint wParam, IntPtr lParam);
-}
-'@ -ErrorAction SilentlyContinue
-        [void][JieJieJieFocusCleanup]::PostMessage($overlay, 0x0100, 0x1B, [IntPtr]::Zero)
+        [void][JjjFocusSmoke]::PostMessage($overlay, 0x0100, 0x1B, [IntPtr]::Zero)
     }
     $fixture.Close()
     $fixture.Dispose()
+    if ($null -ne $launchedProc -and -not $launchedProc.HasExited) {
+        $mainWin = [JjjFocusSmoke]::FindByClass("FeatherShot.MessageWindow")
+        if ($mainWin -ne [IntPtr]::Zero) {
+            [void][JjjFocusSmoke]::PostMessage($mainWin, 0x0010, 0, [IntPtr]::Zero)
+            $launchedProc.WaitForExit(3000) | Out-Null
+        }
+        if (-not $launchedProc.HasExited) {
+            $launchedProc | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
-Write-Output "Focus smoke test passed: PrtSc activated the overlay and Esc cancelled it."
+Write-Output "Focus smoke test passed: PrtSc activated the JJJ overlay and Esc cancelled it without leaking."

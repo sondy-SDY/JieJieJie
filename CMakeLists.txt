@@ -76,8 +76,10 @@ if(JJJ_WORKSTREAM STREQUAL "ALL")
   )
 
   add_custom_command(TARGET JJJ POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_SOURCE_DIR}/scripts" "$<TARGET_FILE_DIR:JJJ>/scripts"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:JJJ>/scripts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/scripts/windows-ocr.ps1"
+            "$<TARGET_FILE_DIR:JJJ>/scripts/windows-ocr.ps1"
   )
 
   install(TARGETS JJJ RUNTIME DESTINATION .)

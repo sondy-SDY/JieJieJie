@@ -2,15 +2,17 @@
 # NOTE: src/ai.cpp, src/translation_overlay.cpp, and src/local_api.cpp are already
 # compiled into JJJ in CMakeLists.txt; do NOT append them to JJJ_EXTRA_SOURCES.
 
-add_library(ws_ai_api_obj OBJECT
-  src/ai.cpp
-  src/translation_overlay.cpp
-  src/local_api.cpp
-)
-target_link_libraries(ws_ai_api_obj PRIVATE jjj_foundation)
-target_compile_options(ws_ai_api_obj PRIVATE
-  $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
-)
+if(JJJ_WORKSTREAM STREQUAL "ai_api")
+  add_library(ws_ai_api_obj OBJECT
+    src/ai.cpp
+    src/translation_overlay.cpp
+    src/local_api.cpp
+  )
+  target_link_libraries(ws_ai_api_obj PRIVATE jjj_foundation)
+  target_compile_options(ws_ai_api_obj PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus>
+  )
+endif()
 
 if(BUILD_TESTING)
   if(NOT TARGET ai_endpoint_test)

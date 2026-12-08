@@ -140,7 +140,7 @@ constexpr std::array<BilingualPair, static_cast<size_t>(StrId::Count)> kStrings 
     {L"AI & OCR", L"AI 与 OCR"},                                // CatAiOcr
     {L"History & Export", L"历史与导出"},                       // CatHistory
     {L"Themes & Appearance", L"主题与外观"},                    // CatThemes
-    {L"Automation, API & About", L"自动化与关于"},              // CatAutomation
+    {L"Automation & About", L"自动化与关于"},                   // CatAutomation
 
     {L"Switch Theme", L"切换主题"},                             // TraySwitchTheme
     {L"Tools", L"实用工具"},                                    // TrayTools

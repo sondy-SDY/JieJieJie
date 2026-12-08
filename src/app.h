@@ -75,6 +75,7 @@ class App final {
   HICON appIcon_{};
   bool fallbackHotkeys_{false};
   bool capturing_{false};
+  bool startWithLoupe_{false};
   UINT heldCaptureKey_{};
   Config config_;
   HistoryStore history_;

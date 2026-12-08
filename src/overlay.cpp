@@ -20,6 +20,7 @@ constexpr UINT_PTR kStatusTimerId = 72;
 constexpr UINT_PTR kCaretTimerId = 73;
 constexpr UINT_PTR kCountdownTickTimerId = 74;
 constexpr UINT_PTR kCountdownFireTimerId = 75;
+constexpr UINT_PTR kScrollProbeTimerId = 76;
 
 // Top Floating Mode Bar: 674 x 52 logical px (#9/#12)
 constexpr float kBarWidth = 674.0f;
@@ -150,32 +151,6 @@ bool GetAccurateWindowRect(HWND hwnd, RECT* out) {
   return GetWindowRect(hwnd, out) != FALSE && IsUsefulRect(*out);
 }
 
-struct WindowAtCtx {
-  POINT point{};
-  HWND ignored{};
-  HWND found{};
-  RECT rect{};
-};
-
-BOOL CALLBACK FindTopWindowAt(HWND hwnd, LPARAM raw) {
-  auto& ctx = *reinterpret_cast<WindowAtCtx*>(raw);
-  if (hwnd == ctx.ignored || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-  if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
-  wchar_t cls[96]{};
-  GetClassNameW(hwnd, cls, _countof(cls));
-  if (std::wstring_view(cls).rfind(L"FeatherShot.", 0) == 0) return TRUE;
-  DWORD cloaked = 0;
-  DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-  if (cloaked) return TRUE;
-  RECT rect{};
-  if (GetAccurateWindowRect(hwnd, &rect) && PtInRect(&rect, ctx.point)) {
-    ctx.found = hwnd;
-    ctx.rect = rect;
-    return FALSE;
-  }
-  return TRUE;
-}
-
 bool RectsNearlyEqual(const RECT& a, const RECT& b) {
   return std::abs(a.left - b.left) <= 2 && std::abs(a.top - b.top) <= 2 &&
          std::abs(a.right - b.right) <= 2 && std::abs(a.bottom - b.bottom) <= 2;
@@ -184,35 +159,81 @@ bool RectsNearlyEqual(const RECT& a, const RECT& b) {
 void AppendUniqueRect(std::vector<RECT>& chain, const RECT& r, const RECT& desktopBounds) {
   RECT clipped{};
   if (!IntersectRect(&clipped, &r, &desktopBounds) || !IsUsefulRect(clipped)) return;
-  if (RectWidth(clipped) < 12 || RectHeight(clipped) < 12) return;
+  if (RectWidth(clipped) < 16 || RectHeight(clipped) < 16) return;
   for (const auto& existing : chain) {
     if (RectsNearlyEqual(existing, clipped)) return;
   }
   chain.push_back(clipped);
 }
 
-void CollectUiaHierarchyAt(IUIAutomation* uia, IUIAutomationTreeWalker* walker,
-                           IUIAutomationElement* parent, POINT pt,
-                           const RECT& desktopBounds, int depth,
-                           std::vector<RECT>& outDeepestFirst) {
-  if (!uia || !walker || !parent || depth > 7) return;
-  ComPtr<IUIAutomationElement> child;
-  if (FAILED(walker->GetFirstChildElement(parent, &child)) || !child) return;
+bool IsIgnoredOverlayClass(HWND hwnd) {
+  wchar_t cls[96]{};
+  GetClassNameW(hwnd, cls, _countof(cls));
+  const std::wstring_view sv(cls);
+  return sv.rfind(L"FeatherShot.", 0) == 0 || sv.rfind(L"JJJ.", 0) == 0 ||
+         sv == L"Progman" || sv == L"WorkerW" || sv == L"Windows.UI.Core.CoreWindow";
+}
 
-  int checked = 0;
-  while (child && checked < 48) {
-    ++checked;
-    RECT rc{};
-    if (SUCCEEDED(child->get_CurrentBoundingRectangle(&rc)) &&
-        IsUsefulRect(rc) && PtInRect(&rc, pt)) {
-      CollectUiaHierarchyAt(uia, walker, child.Get(), pt, desktopBounds, depth + 1, outDeepestFirst);
-      AppendUniqueRect(outDeepestFirst, rc, desktopBounds);
-      break;
-    }
-    ComPtr<IUIAutomationElement> next;
-    if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
-    child = std::move(next);
+struct EnumChildrenCtx {
+  RECT parentRect{};
+  RECT desktopBounds{};
+  std::vector<RECT>* out{};
+  int count{0};
+};
+
+BOOL CALLBACK CollectChildRectProc(HWND child, LPARAM raw) {
+  auto& ctx = *reinterpret_cast<EnumChildrenCtx*>(raw);
+  if (ctx.count >= 96) return FALSE;
+  if (!IsWindowVisible(child)) return TRUE;
+  RECT rc{};
+  if (!GetWindowRect(child, &rc)) return TRUE;
+  RECT clipped{};
+  if (!IntersectRect(&clipped, &rc, &ctx.parentRect)) return TRUE;
+  if (!IntersectRect(&clipped, &clipped, &ctx.desktopBounds)) return TRUE;
+  if (RectWidth(clipped) < 24 || RectHeight(clipped) < 24) return TRUE;
+  if (RectsNearlyEqual(clipped, ctx.parentRect)) return TRUE;
+  AppendUniqueRect(*ctx.out, clipped, ctx.desktopBounds);
+  ++ctx.count;
+  return TRUE;
+}
+
+void LoadFastChildRects(HWND parent, const RECT& parentRect, const RECT& desktopBounds,
+                        std::vector<RECT>& out) {
+  out.clear();
+  if (!parent || !IsWindow(parent)) return;
+  EnumChildrenCtx ctx{parentRect, desktopBounds, &out, 0};
+  EnumChildWindows(parent, CollectChildRectProc, reinterpret_cast<LPARAM>(&ctx));
+  std::sort(out.begin(), out.end(), [](const RECT& a, const RECT& b) {
+    const int64_t areaA = static_cast<int64_t>(RectWidth(a)) * RectHeight(a);
+    const int64_t areaB = static_cast<int64_t>(RectWidth(b)) * RectHeight(b);
+    return areaA < areaB;
+  });
+}
+
+HBITMAP CreateDimmedBitmap(const Image& src, Gdiplus::Color shade) {
+  if (src.empty()) return nullptr;
+  Image dimmed;
+  dimmed.width = src.width;
+  dimmed.height = src.height;
+  dimmed.pixels.resize(src.pixels.size());
+
+  const uint32_t a = shade.GetA();
+  const uint32_t invA = 255u - a;
+  const uint32_t sb = static_cast<uint32_t>(shade.GetB()) * a;
+  const uint32_t sg = static_cast<uint32_t>(shade.GetG()) * a;
+  const uint32_t sr = static_cast<uint32_t>(shade.GetR()) * a;
+
+  const uint8_t* in = src.pixels.data();
+  uint8_t* out = dimmed.pixels.data();
+  const size_t pixelCount = static_cast<size_t>(src.width) * static_cast<size_t>(src.height);
+  for (size_t i = 0; i < pixelCount; ++i) {
+    const size_t off = i * 4;
+    out[off + 0] = static_cast<uint8_t>((static_cast<uint32_t>(in[off + 0]) * invA + sb + 127u) / 255u);
+    out[off + 1] = static_cast<uint8_t>((static_cast<uint32_t>(in[off + 1]) * invA + sg + 127u) / 255u);
+    out[off + 2] = static_cast<uint8_t>((static_cast<uint32_t>(in[off + 2]) * invA + sr + 127u) / 255u);
+    out[off + 3] = 255u;
   }
+  return CreateBitmap(dimmed);
 }
 
 bool ActivateForCapture(HWND window, HWND source) {
@@ -574,6 +595,8 @@ CaptureOverlay::CaptureOverlay(HINSTANCE instance, CaptureRequest request,
       request_(request),
       callback_(std::move(callback)),
       hooks_(std::move(hooks)),
+      altHeld_((GetKeyState(VK_MENU) & 0x8000) != 0),
+      loupeManual_(hooks_.startWithLoupe),
       recordFormat_(hooks_.defaultRecordFormat),
       recordFps_(hooks_.defaultRecordFps) {
   colorHistory_.LoadFrom(hooks_.colorHistory);
@@ -590,6 +613,7 @@ CaptureOverlay::CaptureOverlay(HINSTANCE instance, CaptureRequest request,
 
 CaptureOverlay::~CaptureOverlay() {
   if (background_) DeleteObject(background_);
+  if (dimmedBackground_) DeleteObject(dimmedBackground_);
   if (backBuffer_) DeleteObject(backBuffer_);
 }
 
@@ -705,18 +729,17 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
   desktop_ = CaptureDesktop(hooks_.showCursor);
   if (desktop_.image.empty()) return false;
   background_ = CreateBitmap(desktop_.image);
+  dimmedBackground_ = CreateDimmedBitmap(desktop_.image, CurrentTheme().overlayShade);
   HDC screen = GetDC(nullptr);
   backBuffer_ = CreateCompatibleBitmap(screen, desktop_.image.width, desktop_.image.height);
   ReleaseDC(nullptr, screen);
-  if (!background_ || !backBuffer_) return false;
+  if (!background_ || !dimmedBackground_ || !backBuffer_) return false;
 
-  if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
-                              IID_PPV_ARGS(&uia_)))) {
-    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                     IID_PPV_ARGS(&uia_));
-  }
+  // Snapshot visible top-level windows ONCE in Z-order before showing our overlay (<2ms).
+  PopulateWindowCache();
 
   WNDCLASSEXW cls{sizeof(cls)};
+  cls.style = CS_DBLCLKS;
   cls.hInstance = instance_;
   cls.lpfnWndProc = WindowProc;
   cls.lpszClassName = kOverlayClass;
@@ -758,14 +781,13 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
     RECT clipped{};
     if (IntersectRect(&clipped, &*suggestedRect, &desktop_.bounds) && IsUsefulRect(clipped)) {
       if (request_.mode == CaptureMode::Window) selection_ = clipped;
-      else hover_ = clipped;
+      else if (IsAutoSnapActive()) hover_ = clipped;
     }
   }
   if (request_.mode == CaptureMode::Fullscreen) selection_ = desktop_.bounds;
 
   ShowWindow(window_, SW_SHOW);
   ActivateForCapture(window_, request_.activationSource);
-  SetCapture(window_);
   SetCursor(LoadCursorW(nullptr, IDC_CROSS));
   prevLoupeRect_ = ComputeLoupeRect();
   InvalidateRect(window_, nullptr, FALSE);
@@ -777,10 +799,78 @@ bool CaptureOverlay::Create(std::optional<RECT> suggestedRect) {
     } else {
       PostMessageW(window_, kFinishImmediateMsg, 0, 0);
     }
-  } else {
+  } else if (IsAutoSnapActive()) {
     UpdateHover(cursor, true);
   }
   return true;
+}
+
+void CaptureOverlay::PopulateWindowCache() {
+  cachedWindows_.clear();
+  struct EnumCtx {
+    RECT desktopBounds{};
+    std::vector<CachedWindow>* out{};
+  } ctx{desktop_.bounds, &cachedWindows_};
+
+  EnumWindows(
+      [](HWND hwnd, LPARAM raw) -> BOOL {
+        auto& c = *reinterpret_cast<EnumCtx*>(raw);
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_TOOLWINDOW) return TRUE;
+        if ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT)) return TRUE;
+        if (IsIgnoredOverlayClass(hwnd)) return TRUE;
+        DWORD cloaked = 0;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        if (cloaked) return TRUE;
+        RECT rect{};
+        if (!GetAccurateWindowRect(hwnd, &rect)) return TRUE;
+        RECT clipped{};
+        if (!IntersectRect(&clipped, &rect, &c.desktopBounds) ||
+            RectWidth(clipped) < 24 || RectHeight(clipped) < 24) {
+          return TRUE;
+        }
+        CachedWindow entry;
+        entry.hwnd = hwnd;
+        entry.rect = clipped;
+        c.out->push_back(std::move(entry));
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+}
+
+bool CaptureOverlay::IsLoupeActive() const {
+  return hasCursor_ && stage_ != Stage::Editing && stage_ != Stage::Releasing &&
+         (altHeld_ || loupeManual_);
+}
+
+bool CaptureOverlay::IsAutoSnapActive() const {
+  return stage_ == Stage::Aiming && !toolsPopoverOpen_ &&
+         (altHeld_ || request_.mode == CaptureMode::Window || request_.mode == CaptureMode::Scroll);
+}
+
+void CaptureOverlay::SetAltHeld(bool held) {
+  if (held == altHeld_) return;
+  altHeld_ = held;
+  if (!window_) return;
+
+  if (stage_ == Stage::Aiming) {
+    if (IsAutoSnapActive()) {
+      UpdateHover(ToScreenPoint(cursorClient_), true);
+    } else {
+      hover_ = {};
+      snapChain_.clear();
+      snapDepth_ = 0;
+      lastActiveDirty_ = {};
+    }
+    prevLoupeRect_ = ComputeLoupeRect();
+    InvalidateRect(window_, nullptr, FALSE);
+  } else if (stage_ == Stage::Dragging) {
+    const RECT oldLoupe = prevLoupeRect_;
+    prevLoupeRect_ = ComputeLoupeRect();
+    if (!IsRectEmpty(&oldLoupe)) InvalidateClientRect(oldLoupe, 12);
+    if (!IsRectEmpty(&prevLoupeRect_)) InvalidateClientRect(prevLoupeRect_, 12);
+  }
 }
 
 RECT CaptureOverlay::ToClientRect(const RECT& screen) const {
@@ -818,7 +908,7 @@ void CaptureOverlay::InvalidateCrosshair(POINT oldPt, POINT newPt) {
 }
 
 RECT CaptureOverlay::ComputeLoupeRect() const {
-  if (!hasCursor_ || !showLoupe_ || stage_ == Stage::Editing || stage_ == Stage::Releasing) {
+  if (!IsLoupeActive()) {
     return RECT{};
   }
   const int lw = static_cast<int>(std::lround(kLoupeW * uiScale_));
@@ -851,12 +941,74 @@ RECT CaptureOverlay::ComputeRulerDirtyRect(const PixelEdgeMeasurement& m) const 
               std::max(m.bottomY, m.originY) + pad};
 }
 
+RECT CaptureOverlay::ComputeDimensionBadgeRect(const RECT& activeClient, const RECT& activeScreen,
+                                               const Theme& theme, std::wstring* outText) const {
+  RECT displayRect = activeScreen;
+  if (request_.mode == CaptureMode::Record && recordFormat_ == RecordFormat::Mp4) {
+    displayRect = SnapRectForMp4(activeScreen);
+  }
+  wchar_t dims[96]{};
+  if (stage_ == Stage::Aiming && snapChain_.size() > 1) {
+    swprintf_s(dims, L"%d \u00D7 %d  \u00B7  %d/%zu",
+               RectWidth(displayRect), RectHeight(displayRect),
+               snapDepth_ + 1, snapChain_.size());
+  } else if (theme.style == ThemeStyle::StudioMono) {
+    swprintf_s(dims, L"%d \u00D7 %d  \u00B7  %d,%d",
+               RectWidth(displayRect), RectHeight(displayRect),
+               displayRect.left, displayRect.top);
+  } else {
+    swprintf_s(dims, L"%d \u00D7 %d", RectWidth(displayRect), RectHeight(displayRect));
+  }
+  if (outText) *outText = dims;
+
+  const size_t chars = std::wcslen(dims);
+  const float badgeW = std::max(88.0f, static_cast<float>(chars) * 7.4f + 24.0f) * uiScale_;
+  const float badgeH = 24.0f * uiScale_;
+
+  const POINT anchorScreen{activeScreen.left, activeScreen.top};
+  HMONITOR mon = MonitorFromPoint(anchorScreen, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{sizeof(mi)};
+  GetMonitorInfoW(mon, &mi);
+  const RECT monClient = ToClientRect(mi.rcMonitor);
+
+  const int bw = static_cast<int>(std::ceil(badgeW));
+  const int bh = static_cast<int>(std::ceil(badgeH));
+  const int gap = static_cast<int>(std::ceil(8.0f * uiScale_));
+  int bx = std::clamp(static_cast<int>(activeClient.left),
+                      static_cast<int>(monClient.left + 4),
+                      std::max(static_cast<int>(monClient.left + 4),
+                               static_cast<int>(monClient.right - bw - 4)));
+  int by = (activeClient.top - bh - gap >= monClient.top + 4)
+      ? (activeClient.top - bh - gap)
+      : (activeClient.top + gap);
+  by = std::clamp(by, static_cast<int>(monClient.top + 4),
+                  std::max(static_cast<int>(monClient.top + 4),
+                           static_cast<int>(monClient.bottom - bh - 4)));
+  return RECT{bx, by, bx + bw, by + bh};
+}
+
 RECT CaptureOverlay::ComputeSelectionDirtyRect(const RECT& screenRect) const {
   if (!IsUsefulRect(screenRect)) return RECT{};
-  RECT c = ToClientRect(screenRect);
-  const int topPad = static_cast<int>(std::ceil(40.0f * uiScale_));
-  const int sidePad = static_cast<int>(std::ceil(18.0f * uiScale_));
-  return RECT{c.left - sidePad, c.top - topPad, c.right + sidePad, c.bottom + sidePad};
+  const RECT c = ToClientRect(screenRect);
+  const int pad = static_cast<int>(std::ceil(24.0f * uiScale_));
+  RECT dirty{c.left - pad, c.top - pad, c.right + pad, c.bottom + pad};
+  RECT badge = ComputeDimensionBadgeRect(c, screenRect, CurrentTheme());
+  const int bPad = static_cast<int>(std::ceil(8.0f * uiScale_));
+  InflateRect(&badge, bPad, bPad);
+  RECT combined{};
+  UnionRect(&combined, &dirty, &badge);
+  return combined;
+}
+
+void CaptureOverlay::InvalidateActiveTransition(const RECT& nextScreenRect) {
+  const RECT nextDirty = ComputeSelectionDirtyRect(nextScreenRect);
+  if (!IsRectEmpty(&lastActiveDirty_)) {
+    InvalidateClientRect(lastActiveDirty_, 4);
+  }
+  if (!IsRectEmpty(&nextDirty)) {
+    InvalidateClientRect(nextDirty, 4);
+  }
+  lastActiveDirty_ = nextDirty;
 }
 
 void CaptureOverlay::BuildModeBar() {
@@ -1210,17 +1362,22 @@ void CaptureOverlay::ToggleEditStage() {
 }
 
 void CaptureOverlay::SelectMode(CaptureMode mode) {
+  if (typingText_) CommitInlineText(false);
   request_.mode = mode;
   if (mode == CaptureMode::Freehand) request_.shape = CaptureShape::Freehand;
   else if (mode == CaptureMode::Ellipse) request_.shape = CaptureShape::Ellipse;
   else request_.shape = CaptureShape::Rectangle;
 
+  stage_ = Stage::Aiming;
   toolsPopoverOpen_ = false;
   selection_ = {};
   hover_ = {};
+  clickSnapRect_ = {};
+  lastActiveDirty_ = {};
   lassoPoints_.clear();
   snapChain_.clear();
   snapDepth_ = 0;
+  annotations_.Clear();
   hotModeButton_ = -1;
   BuildModeBar();
 
@@ -1235,41 +1392,58 @@ void CaptureOverlay::SelectMode(CaptureMode mode) {
   }
   POINT cursor{};
   GetCursorPos(&cursor);
-  UpdateHover(cursor, true);
+  if (IsAutoSnapActive()) UpdateHover(cursor, true);
+  prevLoupeRect_ = ComputeLoupeRect();
   InvalidateRect(window_, nullptr, FALSE);
 }
 
 void CaptureOverlay::UpdateHover(POINT screen, bool force) {
-  if (stage_ != Stage::Aiming || toolsPopoverOpen_) return;
-  const ULONGLONG now = GetTickCount64();
-  if (!force && now - lastHoverScan_ < 75) return;
-  if (!force && std::abs(screen.x - lastSnapCursor_.x) < 3 &&
-      std::abs(screen.y - lastSnapCursor_.y) < 3) {
+  if (!IsAutoSnapActive()) {
+    if (!IsRectEmpty(&hover_)) {
+      hover_ = {};
+      snapChain_.clear();
+      snapDepth_ = 0;
+      InvalidateActiveTransition(RECT{});
+    }
     return;
   }
-  lastHoverScan_ = now;
+  if (!force && std::abs(screen.x - lastSnapCursor_.x) < 2 &&
+      std::abs(screen.y - lastSnapCursor_.y) < 2) {
+    return;
+  }
   lastSnapCursor_ = screen;
 
+  // Instant pure in-memory Z-order lookup (~5 microseconds, zero UIA/COM RPC stalls!).
+  CachedWindow* matched = nullptr;
+  for (auto& cw : cachedWindows_) {
+    if (PtInRect(&cw.rect, screen)) {
+      matched = &cw;
+      break;
+    }
+  }
+
   std::vector<RECT> nextChain;
-  if (request_.mode == CaptureMode::Scroll) {
-    if (auto scrollable = FindScrollableRegionAt(screen)) {
-      AppendUniqueRect(nextChain, *scrollable, desktop_.bounds);
+  if (matched) {
+    if (request_.mode == CaptureMode::Scroll) {
+      if (scrollCacheHwnd_ == matched->hwnd && IsUsefulRect(scrollCacheRect_) &&
+          PtInRect(&scrollCacheRect_, screen)) {
+        AppendUniqueRect(nextChain, scrollCacheRect_, desktop_.bounds);
+      } else if (window_) {
+        scrollProbePending_ = true;
+        SetTimer(window_, kScrollProbeTimerId, 120, nullptr);
+      }
+    } else {
+      if (!matched->childrenLoaded) {
+        matched->childrenLoaded = true;
+        LoadFastChildRects(matched->hwnd, matched->rect, desktop_.bounds, matched->children);
+      }
+      for (const RECT& childRc : matched->children) {
+        if (PtInRect(&childRc, screen)) {
+          AppendUniqueRect(nextChain, childRc, desktop_.bounds);
+        }
+      }
     }
-  }
-
-  WindowAtCtx ctx{screen, window_};
-  EnumWindows(FindTopWindowAt, reinterpret_cast<LPARAM>(&ctx));
-
-  if (ctx.found && uia_ && request_.mode != CaptureMode::Scroll) {
-    ComPtr<IUIAutomationElement> root;
-    ComPtr<IUIAutomationTreeWalker> walker;
-    if (SUCCEEDED(uia_->ElementFromHandle(ctx.found, &root)) && root &&
-        SUCCEEDED(uia_->get_ControlViewWalker(&walker)) && walker) {
-      CollectUiaHierarchyAt(uia_.Get(), walker.Get(), root.Get(), screen, desktop_.bounds, 0, nextChain);
-    }
-  }
-  if (ctx.found) {
-    AppendUniqueRect(nextChain, ctx.rect, desktop_.bounds);
+    AppendUniqueRect(nextChain, matched->rect, desktop_.bounds);
   }
 
   const RECT prevHover = hover_;
@@ -1287,21 +1461,49 @@ void CaptureOverlay::UpdateHover(POINT screen, bool force) {
   }
 
   if (std::memcmp(&prevHover, &hover_, sizeof(RECT)) != 0) {
-    InvalidateClientRect(ComputeSelectionDirtyRect(prevHover), 8);
-    InvalidateClientRect(ComputeSelectionDirtyRect(hover_), 8);
+    InvalidateActiveTransition(hover_);
+  }
+}
+
+void CaptureOverlay::UpdateScrollHover() {
+  scrollProbePending_ = false;
+  if (stage_ != Stage::Aiming || request_.mode != CaptureMode::Scroll || toolsPopoverOpen_) return;
+  const POINT screen = ToScreenPoint(cursorClient_);
+  CachedWindow* matched = nullptr;
+  for (auto& cw : cachedWindows_) {
+    if (PtInRect(&cw.rect, screen)) {
+      matched = &cw;
+      break;
+    }
+  }
+  if (!matched) return;
+  if (auto scrollable = FindScrollableRegionAt(screen)) {
+    RECT clipped{};
+    if (IntersectRect(&clipped, &*scrollable, &desktop_.bounds) && IsUsefulRect(clipped)) {
+      scrollCacheHwnd_ = matched->hwnd;
+      scrollCacheRect_ = clipped;
+      std::vector<RECT> nextChain;
+      AppendUniqueRect(nextChain, clipped, desktop_.bounds);
+      AppendUniqueRect(nextChain, matched->rect, desktop_.bounds);
+      const RECT prevHover = hover_;
+      snapChain_ = std::move(nextChain);
+      snapDepth_ = 0;
+      hover_ = snapChain_.empty() ? RECT{} : snapChain_.front();
+      if (std::memcmp(&prevHover, &hover_, sizeof(RECT)) != 0) {
+        InvalidateActiveTransition(hover_);
+      }
+    }
   }
 }
 
 void CaptureOverlay::StepSnapDepth(int delta) {
-  if (stage_ != Stage::Aiming || snapChain_.empty()) return;
+  if (!IsAutoSnapActive() || snapChain_.empty()) return;
   const int nextDepth = std::clamp(snapDepth_ + delta, 0,
                                    static_cast<int>(snapChain_.size()) - 1);
   if (nextDepth == snapDepth_) return;
-  const RECT prevHover = hover_;
   snapDepth_ = nextDepth;
   hover_ = snapChain_[static_cast<size_t>(snapDepth_)];
-  InvalidateClientRect(ComputeSelectionDirtyRect(prevHover), 8);
-  InvalidateClientRect(ComputeSelectionDirtyRect(hover_), 8);
+  InvalidateActiveTransition(hover_);
 }
 
 void CaptureOverlay::CopyLoupeColor() {
@@ -1363,8 +1565,9 @@ void CaptureOverlay::StartInternalDelay(int seconds) {
   KillTimer(window_, kReleaseTimerId);
   KillTimer(window_, kStatusTimerId);
   KillTimer(window_, kCaretTimerId);
+  KillTimer(window_, kScrollProbeTimerId);
   if (activeWindow_ == window_) activeWindow_ = nullptr;
-  ReleaseCapture();
+  if (GetCapture() == window_) ReleaseCapture();
   ShowWindow(window_, SW_HIDE);
 
   HINSTANCE inst = instance_;
@@ -1374,6 +1577,7 @@ void CaptureOverlay::StartInternalDelay(int seconds) {
   auto hk = std::move(hooks_);
   desktop_.image = {};
   if (background_) { DeleteObject(background_); background_ = nullptr; }
+  if (dimmedBackground_) { DeleteObject(dimmedBackground_); dimmedBackground_ = nullptr; }
   if (backBuffer_) { DeleteObject(backBuffer_); backBuffer_ = nullptr; }
   DestroyWindow(window_);
 
@@ -1392,6 +1596,7 @@ void CaptureOverlay::EnterEditStage() {
   dockCustomPos_ = false;
   RefreshEditBase();
   BuildEditDock();
+  lastActiveDirty_ = ComputeSelectionDirtyRect(selection_);
   InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -1467,8 +1672,9 @@ void CaptureOverlay::Finish(FinishAction action) {
   KillTimer(window_, kReleaseTimerId);
   KillTimer(window_, kStatusTimerId);
   KillTimer(window_, kCaretTimerId);
+  KillTimer(window_, kScrollProbeTimerId);
   if (activeWindow_ == window_) activeWindow_ = nullptr;
-  ReleaseCapture();
+  if (GetCapture() == window_) ReleaseCapture();
   ShowWindow(window_, SW_HIDE);
 
   OverlayResult result;
@@ -1499,6 +1705,7 @@ void CaptureOverlay::Finish(FinishAction action) {
   desktop_.image = {};
   editBaseImage_ = {};
   if (background_) { DeleteObject(background_); background_ = nullptr; }
+  if (dimmedBackground_) { DeleteObject(dimmedBackground_); dimmedBackground_ = nullptr; }
   if (backBuffer_) { DeleteObject(backBuffer_); backBuffer_ = nullptr; }
 
   auto callback = std::move(callback_);
@@ -1530,11 +1737,32 @@ void CaptureOverlay::Paint() {
   if (IsRectEmpty(&clip)) clip = RECT{0, 0, fullW, fullH};
   const int clipW = std::max(1, RectWidth(clip)), clipH = std::max(1, RectHeight(clip));
 
+  const bool isSelectionLive = (stage_ == Stage::Dragging || stage_ == Stage::Editing ||
+                                stage_ == Stage::Releasing);
+  const RECT activeScreen = isSelectionLive ? selection_ : hover_;
+  const bool hasActiveRect = IsUsefulRect(activeScreen);
+  const RECT active = hasActiveRect ? ToClientRect(activeScreen) : RECT{};
+
   HDC bufferDc = CreateCompatibleDC(windowDc);
   HGDIOBJ oldBuffer = SelectObject(bufferDc, backBuffer_);
   HDC source = CreateCompatibleDC(bufferDc);
-  HGDIOBJ old = SelectObject(source, background_);
+
+  // 1. Ultra-fast pre-dimmed desktop BitBlt (zero full-screen software alpha blending!)
+  HGDIOBJ old = SelectObject(source, dimmedBackground_);
   BitBlt(bufferDc, clip.left, clip.top, clipW, clipH, source, clip.left, clip.top, SRCCOPY);
+
+  // Restore clean bright pixels inside active rectangular selection / hover via direct BitBlt.
+  const bool isRectCutout = hasActiveRect &&
+      !(isSelectionLive && (request_.shape == CaptureShape::Freehand ||
+                            request_.shape == CaptureShape::Ellipse));
+  if (isRectCutout) {
+    RECT bright{};
+    if (IntersectRect(&bright, &active, &clip)) {
+      SelectObject(source, background_);
+      BitBlt(bufferDc, bright.left, bright.top, RectWidth(bright), RectHeight(bright),
+             source, bright.left, bright.top, SRCCOPY);
+    }
+  }
   SelectObject(source, old);
   DeleteDC(source);
 
@@ -1545,15 +1773,8 @@ void CaptureOverlay::Paint() {
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-    const bool isSelectionLive = (stage_ == Stage::Dragging || stage_ == Stage::Editing ||
-                                  stage_ == Stage::Releasing);
-    const RECT activeScreen = isSelectionLive ? selection_ : hover_;
-    const bool hasActiveRect = IsUsefulRect(activeScreen);
-    const RECT active = hasActiveRect ? ToClientRect(activeScreen) : RECT{};
-
-    // 1. Dimming veil (with rectangular, elliptical, or freehand lasso cutout!)
-    Gdiplus::SolidBrush shade(theme.overlayShade);
-    if (request_.shape == CaptureShape::Freehand && lassoPoints_.size() >= 3 && isSelectionLive) {
+    // Non-rectangular cutouts (Freehand Lasso / Ellipse): reveal bright pixels inside path.
+    if (isSelectionLive && request_.shape == CaptureShape::Freehand && lassoPoints_.size() >= 3) {
       Gdiplus::GraphicsPath polyPath;
       std::vector<Gdiplus::PointF> pts;
       pts.reserve(lassoPoints_.size());
@@ -1562,24 +1783,24 @@ void CaptureOverlay::Paint() {
                          static_cast<float>(p.y - desktop_.bounds.top));
       }
       polyPath.AddPolygon(pts.data(), static_cast<INT>(pts.size()));
-      Gdiplus::Region shadeRegion(Gdiplus::Rect(0, 0, fullW, fullH));
-      shadeRegion.Exclude(&polyPath);
-      g.FillRegion(&shade, &shadeRegion);
-    } else if (request_.shape == CaptureShape::Ellipse && hasActiveRect && isSelectionLive) {
+      const auto saveCut = g.Save();
+      g.SetClip(&polyPath, Gdiplus::CombineModeIntersect);
+      Gdiplus::Bitmap brightBmp(desktop_.image.width, desktop_.image.height,
+                                desktop_.image.stride(), PixelFormat32bppARGB,
+                                const_cast<uint8_t*>(desktop_.image.pixels.data()));
+      g.DrawImage(&brightBmp, clip.left, clip.top, clip.left, clip.top, clipW, clipH, Gdiplus::UnitPixel);
+      g.Restore(saveCut);
+    } else if (isSelectionLive && request_.shape == CaptureShape::Ellipse && hasActiveRect) {
       Gdiplus::GraphicsPath ellPath;
       ellPath.AddEllipse(static_cast<float>(active.left), static_cast<float>(active.top),
                          static_cast<float>(RectWidth(active)), static_cast<float>(RectHeight(active)));
-      Gdiplus::Region shadeRegion(Gdiplus::Rect(0, 0, fullW, fullH));
-      shadeRegion.Exclude(&ellPath);
-      g.FillRegion(&shade, &shadeRegion);
-    } else if (!hasActiveRect) {
-      g.FillRectangle(&shade, 0, 0, fullW, fullH);
-    } else {
-      g.FillRectangle(&shade, 0, 0, fullW, std::max(0L, active.top));
-      g.FillRectangle(&shade, 0, active.bottom, fullW, std::max(0L, fullH - active.bottom));
-      g.FillRectangle(&shade, 0, active.top, std::max(0L, active.left), RectHeight(active));
-      g.FillRectangle(&shade, active.right, active.top,
-                      std::max(0L, fullW - active.right), RectHeight(active));
+      const auto saveCut = g.Save();
+      g.SetClip(&ellPath, Gdiplus::CombineModeIntersect);
+      Gdiplus::Bitmap brightBmp(desktop_.image.width, desktop_.image.height,
+                                desktop_.image.stride(), PixelFormat32bppARGB,
+                                const_cast<uint8_t*>(desktop_.image.pixels.data()));
+      g.DrawImage(&brightBmp, clip.left, clip.top, clip.left, clip.top, clipW, clipH, Gdiplus::UnitPixel);
+      g.Restore(saveCut);
     }
 
     // 2. CyberHud full-screen crosshair guides while aiming
@@ -1590,7 +1811,8 @@ void CaptureOverlay::Paint() {
     }
 
     // 3. Edit Stage non-destructive vector annotations rendered live over selection!
-    if (stage_ == Stage::Editing && hasActiveRect && !editBaseImage_.empty() && !annotations_.Empty()) {
+    if (stage_ == Stage::Editing && dragSelHandle_ < 0 && hasActiveRect &&
+        !editBaseImage_.empty() && !annotations_.Empty()) {
       const Gdiplus::RectF destF(static_cast<float>(active.left), static_cast<float>(active.top),
                                  static_cast<float>(RectWidth(active)), static_cast<float>(RectHeight(active)));
       annotations_.Render(g, editBaseImage_, destF, activeTool_ == ToolKind::Select);
@@ -1666,31 +1888,14 @@ void CaptureOverlay::Paint() {
           DrawHandleNodes(g, active, uiScale_, theme, false);
         }
 
-        // Dimension pill (shown when dragging, editing, or hovering UIA element with depth)
+        // Dimension pill (computed by the exact same helper used for dirty-rect invalidation!)
         if (stage_ == Stage::Dragging || stage_ == Stage::Editing || snapChain_.size() > 1) {
-          RECT displayRect = activeScreen;
-          if (request_.mode == CaptureMode::Record && recordFormat_ == RecordFormat::Mp4) {
-            displayRect = SnapRectForMp4(activeScreen);
-          }
-          wchar_t dims[96]{};
-          if (stage_ == Stage::Aiming && snapChain_.size() > 1) {
-            swprintf_s(dims, L"%d × %d  ·  %d/%zu",
-                       RectWidth(displayRect), RectHeight(displayRect),
-                       snapDepth_ + 1, snapChain_.size());
-          } else if (theme.style == ThemeStyle::StudioMono) {
-            swprintf_s(dims, L"%d × %d  ·  %d,%d",
-                       RectWidth(displayRect), RectHeight(displayRect),
-                       displayRect.left, displayRect.top);
-          } else {
-            swprintf_s(dims, L"%d × %d", RectWidth(displayRect), RectHeight(displayRect));
-          }
-          const float badgeW = (stage_ == Stage::Aiming && snapChain_.size() > 1 ? 154.0f
-              : (theme.style == ThemeStyle::StudioMono ? 166.0f : 102.0f)) * uiScale_;
-          const float badgeH = 23.0f * uiScale_;
-          const float badgeY = active.top - badgeH - 8.0f * uiScale_ >= 4.0f
-              ? active.top - badgeH - 8.0f * uiScale_
-              : static_cast<float>(active.top + 8);
-          Gdiplus::RectF badge(static_cast<float>(active.left), badgeY, badgeW, badgeH);
+          std::wstring dims;
+          const RECT badgeRc = ComputeDimensionBadgeRect(active, activeScreen, theme, &dims);
+          const Gdiplus::RectF badge(static_cast<float>(badgeRc.left),
+                                     static_cast<float>(badgeRc.top),
+                                     static_cast<float>(RectWidth(badgeRc)),
+                                     static_cast<float>(RectHeight(badgeRc)));
           auto badgePath = CreateThemePath(badge, theme.buttonRadius * uiScale_, theme.chamfered);
           Gdiplus::SolidBrush badgeFill(theme.bgGradientStart);
           g.FillPath(&badgeFill, badgePath.get());
@@ -1765,31 +1970,35 @@ void CaptureOverlay::Paint() {
       Gdiplus::Pen lBorder(theme.borderColor, 1.0f);
       g.DrawPath(&lBorder, lPath.get());
 
-      // 11x11 magnified pixel grid (132 x 132 @ 12px/cell)
+      // 11x11 crisp pixel-aligned magnified grid (zero AA seams at 125%-200% DPI!)
       constexpr int kCells = 11;
       constexpr int kHalf = 5;
       constexpr float kCell = 12.0f;
       constexpr float kGridX = 10.0f;
       constexpr float kGridY = 10.0f;
 
-      for (int dy = -kHalf; dy <= kHalf; ++dy) {
-        for (int dx = -kHalf; dx <= kHalf; ++dx) {
-          RgbColor pxCol{0, 0, 0};
-          SamplePixel(desktop_.image, cursorClient_.x + dx, cursorClient_.y + dy, &pxCol);
-          Gdiplus::SolidBrush cellBrush(Gdiplus::Color(255, pxCol.r, pxCol.g, pxCol.b));
-          g.FillRectangle(&cellBrush,
-                          kGridX + (dx + kHalf) * kCell,
-                          kGridY + (dy + kHalf) * kCell,
-                          kCell, kCell);
+      {
+        const auto saveGrid = g.Save();
+        g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        for (int dy = -kHalf; dy <= kHalf; ++dy) {
+          for (int dx = -kHalf; dx <= kHalf; ++dx) {
+            RgbColor pxCol{18, 20, 26};
+            SamplePixel(desktop_.image, cursorClient_.x + dx, cursorClient_.y + dy, &pxCol);
+            Gdiplus::SolidBrush cellBrush(Gdiplus::Color(255, pxCol.r, pxCol.g, pxCol.b));
+            g.FillRectangle(&cellBrush,
+                            kGridX + (dx + kHalf) * kCell,
+                            kGridY + (dy + kHalf) * kCell,
+                            kCell, kCell);
+          }
         }
-      }
-
-      // Subtle pixel grid lines
-      Gdiplus::Pen gridPen(theme.loupeGridLine, 0.6f);
-      for (int i = 0; i <= kCells; ++i) {
-        const float pos = i * kCell;
-        g.DrawLine(&gridPen, kGridX + pos, kGridY, kGridX + pos, kGridY + kCells * kCell);
-        g.DrawLine(&gridPen, kGridX, kGridY + pos, kGridX + kCells * kCell, kGridY + pos);
+        Gdiplus::Pen gridPen(theme.loupeGridLine, 1.0f);
+        for (int i = 0; i <= kCells; ++i) {
+          const float pos = i * kCell;
+          g.DrawLine(&gridPen, kGridX + pos, kGridY, kGridX + pos, kGridY + kCells * kCell);
+          g.DrawLine(&gridPen, kGridX, kGridY + pos, kGridX + kCells * kCell, kGridY + pos);
+        }
+        g.Restore(saveGrid);
       }
 
       // Glowing accent center pixel reticle
@@ -1831,8 +2040,8 @@ void CaptureOverlay::Paint() {
       g.Restore(saveLoupe);
     }
 
-    // 8. Top Floating Mode Bar (674 x 52 logical px)
-    if (stage_ != Stage::Releasing) {
+    // 8. Top Floating Mode Bar (auto-hides during Dragging so top of screen stays unobstructed!)
+    if (stage_ != Stage::Releasing && stage_ != Stage::Dragging) {
       const auto saveBar = g.Save();
       g.TranslateTransform(static_cast<float>(modeBar_.left), static_cast<float>(modeBar_.top));
       g.ScaleTransform(uiScale_, uiScale_);
@@ -2008,9 +2217,12 @@ void CaptureOverlay::Paint() {
         } else if (request_.mode == CaptureMode::Record) {
           hintText = TrDual(L"Drag region to start GIF/MP4 recording  ·  Esc cancel",
                             L"拖动框选录制区域（支持 GIF / MP4）  ·  Esc 取消");
+        } else if (altHeld_) {
+          hintText = TrDual(L"Alt Precision: Click highlighted window  ·  Wheel depth  ·  Release enters Edit  ·  C Color",
+                            L"Alt 增强模式：点击捕获高亮窗口  ·  滚轮切换层级  ·  松开鼠标进标注  ·  C 取色");
         } else {
-          hintText = TrDual(L"Drag to capture  ·  Alt-hold Edit  ·  C Color  ·  M Ruler  ·  Wheel Snap",
-                            L"拖动即截  ·  按住 Alt 进标注  ·  C 取色  ·  M 标尺  ·  滚轮选元素");
+          hintText = TrDual(L"Drag to capture  ·  Hold Alt for Magnifier / Snap / Edit  ·  E Edit  ·  Esc Cancel",
+                            L"直接拖动快速截屏  ·  按住 Alt 放大镜/自动识别/进标注  ·  E 编辑  ·  Esc 取消");
         }
         DrawTextPx(g, hintText, hF, 10.5f * uiScale_, theme.textSecondary);
       }
@@ -2297,8 +2509,30 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         Finish(pendingAction_);
         return 0;
       }
-      if (!finishing_ && reinterpret_cast<HWND>(lParam) != window_ && stage_ != Stage::Editing) {
-        PostMessageW(window_, WM_KEYDOWN, VK_ESCAPE, 0);
+      if (!finishing_ && reinterpret_cast<HWND>(lParam) != window_) {
+        if (stage_ == Stage::Dragging) {
+          stage_ = Stage::Aiming;
+          selection_ = {};
+          clickSnapRect_ = {};
+          lastActiveDirty_ = {};
+          lassoPoints_.clear();
+          InvalidateRect(window_, nullptr, FALSE);
+        } else if (stage_ == Stage::Editing) {
+          draggingDock_ = false;
+          if (dragSelHandle_ >= 0) {
+            dragSelHandle_ = -1;
+            RefreshEditBase();
+            BuildEditDock();
+            InvalidateRect(window_, nullptr, FALSE);
+          }
+          if (drawingAnno_ || dragAnnoHandle_ >= 0) {
+            drawingAnno_ = false;
+            dragAnnoHandle_ = -1;
+            activeAnnoId_ = 0;
+            annotations_.CommitTransaction();
+          }
+          erasingAnno_ = false;
+        }
       }
       return 0;
     case WM_DISPLAYCHANGE:
@@ -2329,7 +2563,10 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         InvalidateClientRect(ComputeLoupeRect(), 10);
         if (stage_ == Stage::Editing) InvalidateClientRect(dockRect_, 32);
       } else if (wParam == kCaretTimerId && typingText_) {
-        InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 10);
+        InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+      } else if (wParam == kScrollProbeTimerId) {
+        KillTimer(window_, kScrollProbeTimerId);
+        if (scrollProbePending_) UpdateScrollHover();
       }
       return 0;
 
@@ -2346,52 +2583,53 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
       const POINT prevCursor = cursorClient_;
       cursorClient_ = client;
       hasCursor_ = true;
+      SetAltHeld((GetKeyState(VK_MENU) & 0x8000) != 0);
 
-      // Dirty-rect invalidation for Loupe
+      // Dirty-rect invalidation for Loupe (generous 12px margin covers AA border & shadow!)
       const RECT nextLoupe = ComputeLoupeRect();
-      if (!IsRectEmpty(&prevLoupeRect_)) InvalidateClientRect(prevLoupeRect_, 4);
-      if (!IsRectEmpty(&nextLoupe)) InvalidateClientRect(nextLoupe, 4);
+      if (!IsRectEmpty(&prevLoupeRect_)) InvalidateClientRect(prevLoupeRect_, 12);
+      if (!IsRectEmpty(&nextLoupe)) InvalidateClientRect(nextLoupe, 12);
       prevLoupeRect_ = nextLoupe;
 
-      // Mode bar & popover hover states (dirty-rect only!)
-      const int nextBtn = HitModeButton(client);
-      const bool nextMore = HitMoreButton(client);
-      const bool nextEdit = HitEditToggle(client);
-      const bool nextCopy = HitCopyToggle(client);
-      if (nextBtn != hotModeButton_ || nextMore != hotMoreButton_ ||
-          nextEdit != hotEditToggle_ || nextCopy != hotCopyToggle_) {
-        hotModeButton_ = nextBtn;
-        hotMoreButton_ = nextMore;
-        hotEditToggle_ = nextEdit;
-        hotCopyToggle_ = nextCopy;
-        InvalidateClientRect(modeBar_, 4);
-      }
-      if (request_.mode == CaptureMode::Record && stage_ == Stage::Aiming) {
-        const int nextRec = HitRecordPill(client);
-        if (nextRec != hotRecordBtn_) {
-          hotRecordBtn_ = nextRec;
-          InvalidateClientRect(recordPill_, 4);
+      // Mode bar & popover hover states (hidden during Dragging!)
+      if (stage_ != Stage::Dragging) {
+        const int nextBtn = HitModeButton(client);
+        const bool nextMore = HitMoreButton(client);
+        const bool nextEdit = HitEditToggle(client);
+        const bool nextCopy = HitCopyToggle(client);
+        if (nextBtn != hotModeButton_ || nextMore != hotMoreButton_ ||
+            nextEdit != hotEditToggle_ || nextCopy != hotCopyToggle_) {
+          hotModeButton_ = nextBtn;
+          hotMoreButton_ = nextMore;
+          hotEditToggle_ = nextEdit;
+          hotCopyToggle_ = nextCopy;
+          InvalidateClientRect(modeBar_, 10);
         }
-      }
-      if (toolsPopoverOpen_) {
-        const int nextPop = HitToolsPopover(client);
-        const int nextSw = HitPopoverSwatch(client);
-        if (nextPop != hotPopoverItem_ || nextSw != hotPopoverSwatch_) {
-          hotPopoverItem_ = nextPop;
-          hotPopoverSwatch_ = nextSw;
-          InvalidateClientRect(toolsPopover_, 4);
+        if (request_.mode == CaptureMode::Record && stage_ == Stage::Aiming) {
+          const int nextRec = HitRecordPill(client);
+          if (nextRec != hotRecordBtn_) {
+            hotRecordBtn_ = nextRec;
+            InvalidateClientRect(recordPill_, 8);
+          }
+        }
+        if (toolsPopoverOpen_) {
+          const int nextPop = HitToolsPopover(client);
+          const int nextSw = HitPopoverSwatch(client);
+          if (nextPop != hotPopoverItem_ || nextSw != hotPopoverSwatch_) {
+            hotPopoverItem_ = nextPop;
+            hotPopoverSwatch_ = nextSw;
+            InvalidateClientRect(toolsPopover_, 8);
+          }
         }
       }
 
       if (stage_ == Stage::Dragging) {
-        const RECT prevSel = selection_;
         if (request_.shape == CaptureShape::Freehand) {
           if (lassoPoints_.empty() ||
               std::abs(screen.x - lassoPoints_.back().x) + std::abs(screen.y - lassoPoints_.back().y) >= 3) {
             lassoPoints_.push_back(screen);
             selection_ = PolygonBoundingBox(lassoPoints_);
-            InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 14);
-            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 14);
+            InvalidateActiveTransition(selection_);
           }
         } else if ((GetKeyState(VK_SPACE) & 0x8000) != 0) {
           // Space-hold pans the selection smoothly
@@ -2400,8 +2638,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           OffsetRect(&selection_, dx, dy);
           dragStart_.x += dx;
           dragStart_.y += dy;
-          InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 12);
-          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          InvalidateActiveTransition(selection_);
         } else {
           POINT endPt = screen;
           if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
@@ -2412,8 +2649,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
             endPt.y = dragStart_.y + (dy >= 0 ? side : -side);
           }
           selection_ = NormalizeRect(dragStart_, endPt);
-          InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 12);
-          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
+          InvalidateActiveTransition(selection_);
         }
         lastDragScreen_ = screen;
         return 0;
@@ -2426,15 +2662,14 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           dockCustomPos_ = true;
           dockOffset_ = POINT{client.x - dockDragAnchor_.x, client.y - dockDragAnchor_.y};
           BuildEditDock();
-          InvalidateClientRect(oldDock, 6);
-          InvalidateClientRect(oldProp, 6);
-          InvalidateClientRect(dockRect_, 6);
-          InvalidateClientRect(propPillRect_, 6);
+          InvalidateClientRect(oldDock, 12);
+          InvalidateClientRect(oldProp, 12);
+          InvalidateClientRect(dockRect_, 12);
+          InvalidateClientRect(propPillRect_, 12);
           return 0;
         }
 
         if (dragSelHandle_ >= 0) {
-          const RECT prevSel = selection_;
           const RECT oldDock = dockRect_;
           const RECT oldProp = propPillRect_;
           const int dx = screen.x - dragStart_.x;
@@ -2452,15 +2687,13 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           RECT clipped{};
           if (IntersectRect(&clipped, &r, &desktop_.bounds) && RectWidth(clipped) >= 8 && RectHeight(clipped) >= 8) {
             selection_ = clipped;
-            RefreshEditBase();
             BuildEditDock();
           }
-          InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 14);
-          InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 14);
-          InvalidateClientRect(oldDock, 6);
-          InvalidateClientRect(oldProp, 6);
-          InvalidateClientRect(dockRect_, 6);
-          InvalidateClientRect(propPillRect_, 6);
+          InvalidateActiveTransition(selection_);
+          InvalidateClientRect(oldDock, 12);
+          InvalidateClientRect(oldProp, 12);
+          InvalidateClientRect(dockRect_, 12);
+          InvalidateClientRect(propPillRect_, 12);
           return 0;
         }
 
@@ -2561,8 +2794,20 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         prevRulerDirty_ = ComputeRulerDirtyRect(currentRuler_);
         InvalidateClientRect(prevRulerDirty_, 8);
       }
-      if (!HitModeBar(client) && !toolsPopoverOpen_) {
+      if (!HitModeBar(client) && IsAutoSnapActive()) {
         UpdateHover(screen);
+      }
+      return 0;
+    }
+
+    case WM_LBUTTONDBLCLK: {
+      if (stage_ == Stage::Editing && activeTool_ == ToolKind::Select &&
+          !HitModeBar(client) && HitDockButton(client) < 0 && HitPropControl(client) < 0 &&
+          PtInRect(&selection_, screen)) {
+        const POINT imgPt = ScreenToImagePoint(screen);
+        if (annotations_.HitTest(imgPt, 10) == 0) {
+          BeginReleaseAnimation(request_.temporary ? FinishAction::CopyOnly : FinishAction::Commit);
+        }
       }
       return 0;
     }
@@ -2705,6 +2950,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         if (HitDockGrip(client)) {
           draggingDock_ = true;
           dockDragAnchor_ = POINT{client.x - dockRect_.left, client.y - dockRect_.top};
+          SetCapture(window_);
           return 0;
         }
         if (const int dIdx = HitDockButton(client); dIdx >= 0) {
@@ -2802,6 +3048,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           dragSelHandle_ = sh;
           dragStart_ = screen;
           dragSelInitial_ = selection_;
+          SetCapture(window_);
           return 0;
         }
 
@@ -2818,6 +3065,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
                 annoDragStartImg_ = imgPt;
                 annoInitial_ = *obj;
                 annotations_.BeginTransaction();
+                SetCapture(window_);
                 return 0;
               }
             }
@@ -2830,6 +3078,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
               annoDragStartImg_ = imgPt;
               annoInitial_ = *obj;
               annotations_.BeginTransaction();
+              SetCapture(window_);
             }
             InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
             return 0;
@@ -2839,6 +3088,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
             dragSelHandle_ = 8;  // Move entire selection
             dragStart_ = screen;
             dragSelInitial_ = selection_;
+            SetCapture(window_);
           }
           InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
           return 0;
@@ -2848,6 +3098,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
 
         if (activeTool_ == ToolKind::Eraser) {
           erasingAnno_ = true;
+          SetCapture(window_);
           if (const uint64_t hit = annotations_.HitTest(imgPt, 12)) {
             annotations_.Remove(hit);
             InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
@@ -2902,17 +3153,25 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         activeAnnoId_ = annotations_.Add(std::move(obj));
         drawingAnno_ = true;
         annoDragStartImg_ = imgPt;
+        SetCapture(window_);
         InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 12);
         return 0;
       }
 
-      // Stage::Aiming -> start dragging
+      // Stage::Aiming -> start dragging (full clean repaint eliminates bright-window / dark-ring ghosting!)
       if (PtInRect(&hintPill_, client)) {
         uiPressed_ = true;
         return 0;
       }
-      const RECT oldHint = hintPill_;
-      const RECT oldRec = recordPill_;
+      if (shiftToggledThisHold_ && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+        // User held Shift intending to draw a 1:1 square — undo the Shift-tap CopyOnly flip.
+        ToggleTemporary();
+        shiftToggledThisHold_ = false;
+      }
+      altHeld_ = (GetKeyState(VK_MENU) & 0x8000) != 0;
+      clickSnapRect_ = (IsAutoSnapActive() && IsUsefulRect(hover_)) ? hover_ : RECT{};
+      hover_ = {};
+      lastActiveDirty_ = {};
       stage_ = Stage::Dragging;
       dragStart_ = screen;
       lastDragScreen_ = screen;
@@ -2921,29 +3180,36 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
       if (request_.shape == CaptureShape::Freehand) {
         lassoPoints_.push_back(screen);
       }
-      InvalidateClientRect(oldHint, 6);
-      InvalidateClientRect(oldRec, 6);
+      SetCapture(window_);
+      InvalidateRect(window_, nullptr, FALSE);
       return 0;
     }
 
     case WM_LBUTTONUP: {
+      if (GetCapture() == window_) ReleaseCapture();
       if (stage_ == Stage::Releasing) return 0;
       if (uiPressed_) { uiPressed_ = false; return 0; }
       if (draggingDock_) { draggingDock_ = false; return 0; }
-      if (dragSelHandle_ >= 0) { dragSelHandle_ = -1; return 0; }
+      if (dragSelHandle_ >= 0) {
+        dragSelHandle_ = -1;
+        RefreshEditBase();
+        BuildEditDock();
+        InvalidateRect(window_, nullptr, FALSE);
+        return 0;
+      }
       if (erasingAnno_) { erasingAnno_ = false; return 0; }
       if (drawingAnno_) {
         drawingAnno_ = false;
         activeAnnoId_ = 0;
         annotations_.CommitTransaction();
-        InvalidateClientRect(dockRect_, 4);
+        InvalidateClientRect(dockRect_, 6);
         return 0;
       }
       if (dragAnnoHandle_ >= 0) {
         dragAnnoHandle_ = -1;
         activeAnnoId_ = 0;
         annotations_.CommitTransaction();
-        InvalidateClientRect(dockRect_, 4);
+        InvalidateClientRect(dockRect_, 6);
         return 0;
       }
 
@@ -2968,14 +3234,16 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
 
         RECT clipped{};
         if (IntersectRect(&clipped, &selection_, &desktop_.bounds)) selection_ = clipped;
-        if (!IsUsefulRect(selection_) && request_.shape != CaptureShape::Freehand && IsUsefulRect(hover_)) {
-          selection_ = hover_;
+        if (!IsUsefulRect(selection_) && request_.shape != CaptureShape::Freehand &&
+            IsUsefulRect(clickSnapRect_)) {
+          selection_ = clickSnapRect_;
         }
+        clickSnapRect_ = {};
 
         if (IsUsefulRect(selection_)) {
-          const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+          altHeld_ = (GetKeyState(VK_MENU) & 0x8000) != 0;
           const FinishAction action = CurrentAction();
-          const bool goEdit = (request_.editStage || altHeld) &&
+          const bool goEdit = (request_.editStage || altHeld_) &&
                               action != FinishAction::Scroll &&
                               action != FinishAction::Record;
           if (goEdit) {
@@ -2985,7 +3253,9 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           }
         } else {
           stage_ = Stage::Aiming;
+          lastActiveDirty_ = {};
           lassoPoints_.clear();
+          if (IsAutoSnapActive()) UpdateHover(screen, true);
           InvalidateRect(window_, nullptr, FALSE);
         }
       }
@@ -3115,12 +3385,11 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
             selection_ = clipped;
             RefreshEditBase();
             BuildEditDock();
-            InvalidateClientRect(ComputeSelectionDirtyRect(prevSel), 14);
-            InvalidateClientRect(ComputeSelectionDirtyRect(selection_), 14);
-            InvalidateClientRect(oldDock, 6);
-            InvalidateClientRect(oldProp, 6);
-            InvalidateClientRect(dockRect_, 6);
-            InvalidateClientRect(propPillRect_, 6);
+            InvalidateActiveTransition(selection_);
+            InvalidateClientRect(oldDock, 12);
+            InvalidateClientRect(oldProp, 12);
+            InvalidateClientRect(dockRect_, 12);
+            InvalidateClientRect(propPillRect_, 12);
           }
           return 0;
         }
@@ -3185,10 +3454,10 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           }
           InvalidateClientRect(modeBar_, 4);
         } else if (wParam == 'Z' && firstPress) {
-          InvalidateClientRect(prevLoupeRect_, 6);
-          showLoupe_ = !showLoupe_;
+          if (!IsRectEmpty(&prevLoupeRect_)) InvalidateClientRect(prevLoupeRect_, 12);
+          loupeManual_ = !loupeManual_;
           prevLoupeRect_ = ComputeLoupeRect();
-          InvalidateClientRect(prevLoupeRect_, 6);
+          if (!IsRectEmpty(&prevLoupeRect_)) InvalidateClientRect(prevLoupeRect_, 12);
         } else if (wParam == VK_UP) {
           StepSnapDepth(1);
         } else if (wParam == VK_DOWN) {
@@ -3198,8 +3467,31 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
 
+    case WM_SYSKEYDOWN:
+      if (wParam == VK_MENU) {
+        SetAltHeld(true);
+      } else if (wParam == VK_F4) {
+        Finish(FinishAction::Cancel);
+      } else if (stage_ == Stage::Aiming && wParam == 'C' && (lParam & (1LL << 30)) == 0) {
+        CopyLoupeColor();
+      } else if (stage_ == Stage::Aiming && wParam == VK_TAB && (lParam & (1LL << 30)) == 0) {
+        CycleColorFormat();
+      }
+      return 0;
+
+    case WM_SYSKEYUP:
+      if (wParam == VK_MENU) {
+        SetAltHeld(false);
+      }
+      return 0;
+
+    case WM_SYSCHAR:
+      // Swallow Alt+<key> system char so Windows never beeps or enters system menu loop.
+      return 0;
+
     case WM_KEYUP:
       if (wParam == VK_SHIFT) shiftToggledThisHold_ = false;
+      if (wParam == VK_MENU) SetAltHeld(false);
       return 0;
 
     case WM_SETCURSOR: {
@@ -3230,6 +3522,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
       KillTimer(window_, kReleaseTimerId);
       KillTimer(window_, kStatusTimerId);
       KillTimer(window_, kCaretTimerId);
+      KillTimer(window_, kScrollProbeTimerId);
       return DefWindowProcW(window_, message, wParam, lParam);
   }
   return DefWindowProcW(window_, message, wParam, lParam);

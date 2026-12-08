@@ -23,8 +23,8 @@ JJJ is built from the ground up on **Win32, C++20, GDI+, DirectComposition/DWM, 
 - **Opt-In Edit Stage (`Edit`)** — Press `E` inside the overlay, hold `Alt` while releasing the selection, pass `--edit`, or enable it as default in Settings to stay in-place with **8 resize handles**, pixel nudging (`Arrows` = 1 px, `Shift+Arrows` = 10 px, `Ctrl+Arrows` = 1 px resize), two-step `Esc`, and the floating Vector Annotation Dock.
 - **8-Mode Floating Glass Bar (`1–8`)** — `1 Region` · `2 Window` · `3 Full` · `4 Scroll` · `5 Pin` · `6 Translate` · `7 OCR` · `8 Record`, plus a compact **`⋯` Tools Popover** (`Freehand Lasso`, `Ellipse`, `Delay 3s/5s/10s`, `Repeat Last`, `Pixel Ruler`, `16-Color Palette`).
 - **Live Save / Copy-Only Toggle (`Shift`)** — Switch between *Save & Copy* and *Copy Only* mid-capture without leaving the overlay.
-- **Smart Window & Control Snap** — Combines `DWMWA_EXTENDED_FRAME_BOUNDS` with UI Automation element hierarchy; use **`Mouse Wheel`** or **`↑` / `↓`** to walk parent/child UI controls.
-- **11×11 Precision Loupe & Color Picker** — Live magnified crosshair (`Z` toggles visibility), press **`C`** to copy pixel color and record into the persistent 16-color palette, and **`Shift+C`** or **`Tab`** to cycle **`HEX` / `RGB` / `HSL` / `HSV` / `CSS`**.
+- **Smart Window & Control Snap (Zero-Lag Cached)** — Pre-snapshots visible windows via `DWMWA_EXTENDED_FRAME_BOUNDS` + fast child-pane hierarchy in memory; active automatically in **Window / Scroll** modes, or on-demand in **Region** mode while holding **`Alt`** (`Mouse Wheel` or `↑` / `↓` steps depth).
+- **11×11 Precision Loupe & Color Picker** — Appears cleanly when holding **`Alt`** (or toggled via **`Z`** / Color Picker tool), keeping default quick box selection 100% uncluttered; press **`C`** to copy pixel color into the persistent 16-color palette, and **`Shift+C`** or **`Tab`** to cycle **`HEX` / `RGB` / `HSL` / `HSV` / `CSS`**.
 - **4-Way Edge Pixel Ruler (`M`)** — Casts pixel-edge rays in all 4 directions around the cursor to measure UI gaps and element dimensions instantaneously.
 - **Delay Countdown HUD & Repeat Last** — Circular `88×88` glass countdown ring (`WDA_EXCLUDEFROMCAPTURE`, hides before capture) and instant **`Repeat Last Region`** (`Ctrl+Alt+PrtSc`).
 - **Optional Cursor Capture & Shutter Sound** — Independently configurable in Settings.
@@ -100,8 +100,9 @@ Enable **Follow Windows Light/Dark (`system_auto`)** in Settings → Themes to a
 |---|---|---|
 | **Aiming** | `1` – `8` | Switch mode (`Region`, `Window`, `Full`, `Scroll`, `Pin`, `Translate`, `OCR`, `Record`) |
 | **Aiming** | `Shift` | Live-toggle **Save & Copy** ↔ **Copy Only** |
-| **Aiming** | `E` (or hold `Alt` on release) | Toggle **Quick** (instant release) ↔ **Edit Stage** |
-| **Aiming** | `Wheel` or `↑` / `↓` | Step UIA parent/child snap depth |
+| **Aiming** | Hold `Alt` | Activate **Precision Mode**: 11×11 Loupe + instant Window/Pane Snap + enter Edit Stage on release |
+| **Aiming** | `E` | Toggle **Quick** (instant release) ↔ **Edit Stage** |
+| **Aiming** | `Wheel` or `↑` / `↓` | Step parent/child snap depth (while `Alt` held or in Window/Scroll mode) |
 | **Aiming** | `C` / `Shift+C` or `Tab` | Copy color under loupe / cycle `HEX · RGB · HSL · HSV · CSS` |
 | **Aiming** | `M` / `Z` | Toggle 4-way **Pixel Ruler** / toggle **11×11 Loupe** |
 | **Edit Stage** | `V` `P` `H` `A` `L` `R` `T` `N` `M` `X` | Select, Pen, Highlighter, Arrow, Line, Shape, Text, Step, Privacy/Spotlight, Eraser |
@@ -246,8 +247,8 @@ curl.exe -H "Authorization: Bearer YOUR_TOKEN" `
 - **编辑台模式（按需开启）**：在截图界面按 `E`、拖选松手时按住 `Alt`、传入 `--edit` 或在设置中设为默认，即可停留在选区上进行 **8 方向手柄微调**、方向键精细移动（`方向键` 1 px、`Shift+方向键` 10 px、`Ctrl+方向键` 1 px 缩放）、两段式 `Esc` 取消以及无损矢量标注。
 - **8 模式顶部悬浮模式栏（`1`～`8`）**：`1 区域` · `2 窗口` · `3 全屏` · `4 滚动` · `5 贴屏` · `6 翻译` · `7 取字` · `8 录屏`，右侧配备 **`⋯` 实用工具弹层**（`自由套索`、`椭圆截图`、`3/5/10 秒延时截图`、`重复上次区域`、`像素标尺`、`16 色取色板`）。
 - **实时切换保存策略（`Shift`）**：截图中按 `Shift` 可在「自动保存并复制」与「仅复制 · 不保存」之间即时切换。
-- **窗口与控件智能吸附**：结合 `DWMWA_EXTENDED_FRAME_BOUNDS` 与 UI Automation 层级识别，滚动 **`鼠标滚轮`** 或按 **`↑` / `↓`** 可在父子控件之间逐级切换吸附范围。
-- **11×11 精准放大镜与取色器**：实时显示像素网格与色值（`Z` 开关放大镜）；按 **`C`** 一键复制颜色并写入 16 色历史色板，按 **`Shift+C`** 或 **`Tab`** 循环切换 **`HEX` / `RGB` / `HSL` / `HSV` / `CSS`**。
+- **零卡顿窗口与控件智能吸附**：启动时一次性缓存 `DWMWA_EXTENDED_FRAME_BOUNDS` 窗口边界与子控件层级，纯内存微秒级响应；在**窗口 / 滚动**模式下自动开启，在默认**区域**模式下**按住 `Alt`** 即时唤出（滚动 **`鼠标滚轮`** 或按 **`↑` / `↓`** 逐级切换吸附范围）。
+- **11×11 精准放大镜与取色器**：默认快速框选不遮挡视野，**按住 `Alt`**（或按 **`Z`** / 启动屏幕取色器）即时浮现像素级放大镜；按 **`C`** 一键复制颜色并写入 16 色历史色板，按 **`Shift+C`** 或 **`Tab`** 循环切换 **`HEX` / `RGB` / `HSL` / `HSV` / `CSS`**。
 - **四向像素标尺（`M`）**：从光标向四方向发射边缘探测射线，即时测量界面间距与元素尺寸。
 - **延时倒计时与重复上次区域**：`88×88` 圆形玻璃倒计时 HUD（`WDA_EXCLUDEFROMCAPTURE`，截图前自动隐藏，绝不入画），支持 **`Ctrl+Alt+PrtSc`** 一键重截上次区域；可选采集鼠标指针与快门提示音。
 

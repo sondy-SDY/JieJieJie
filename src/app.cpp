@@ -7,6 +7,8 @@
 #include "settings_window.h"
 #include "translation_overlay.h"
 
+#include <dwmapi.h>
+
 namespace feather {
 namespace {
 
@@ -811,6 +813,8 @@ OverlayHooks App::MakeOverlayHooks() {
   hooks.showCursor = config_.showCursor;
   hooks.reducedMotion = config_.EffectiveReducedMotion();
   hooks.defaultEditStage = config_.defaultEditStage;
+  hooks.startWithLoupe = startWithLoupe_;
+  startWithLoupe_ = false;
   hooks.defaultRecordFormat = ParseRecordFormat(config_.recordFormat);
   hooks.defaultRecordFps = config_.recordFps;
   return hooks;
@@ -841,7 +845,11 @@ void App::RequestCapture(CaptureRequest request) {
       suggested = FindScrollableRegionAt(cursor);
     } else if (request.mode == CaptureMode::Window) {
       RECT rect{};
-      if (request.activationSource && GetWindowRect(request.activationSource, &rect)) {
+      if (request.activationSource &&
+          ((SUCCEEDED(DwmGetWindowAttribute(request.activationSource, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                            &rect, sizeof(rect))) &&
+            IsUsefulRect(rect)) ||
+           (GetWindowRect(request.activationSource, &rect) && IsUsefulRect(rect)))) {
         suggested = rect;
       }
     }
@@ -878,6 +886,7 @@ void App::StartColorPicker(HWND activationSource) {
   req.temporary = true;
   req.editStage = false;
   req.activationSource = activationSource;
+  startWithLoupe_ = true;
   RequestCapture(req);
 }
 

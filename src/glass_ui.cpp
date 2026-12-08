@@ -617,6 +617,7 @@ struct PreviewState {
   HBITMAP thumbnail{};
   int thumbnailWidth{};
   int thumbnailHeight{};
+  int thumbStageHeight{};
   int sourceWidth{};
   int sourceHeight{};
   CapturePreviewOptions options;
@@ -941,21 +942,25 @@ void PaintPreview(PreviewState& state) {
       }
     }
 
-    // Rounded thumbnail stage
+    // Rounded thumbnail stage (min height 56px so ultra-thin captures never crush layout!)
     const float stageX = 16.0f;
     const float stageY = static_cast<float>(state.thumbTop);
     const float stageW = w - 32.0f;
-    const float stageH = static_cast<float>(state.thumbnailHeight + 8);
+    const float stageH = static_cast<float>(state.thumbStageHeight);
     auto stagePath = CreateThemePath(Gdiplus::RectF(stageX, stageY, stageW, stageH),
                                      theme.buttonRadius, theme.chamfered);
     Gdiplus::SolidBrush stageFill(theme.surfaceCard);
     graphics.FillPath(&stageFill, stagePath.get());
 
-    const int imageX = static_cast<int>(std::round((w - state.thumbnailWidth) * 0.5f));
-    const int imageY = state.thumbTop + 4;
+    const float imageX = stageX + (stageW - static_cast<float>(state.thumbnailWidth)) * 0.5f;
+    const float imageY = stageY + (stageH - static_cast<float>(state.thumbnailHeight)) * 0.5f;
     Gdiplus::Bitmap thumbnail(state.thumbnail, nullptr);
     graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    graphics.DrawImage(&thumbnail, imageX, imageY, state.thumbnailWidth, state.thumbnailHeight);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    graphics.DrawImage(&thumbnail,
+                       Gdiplus::RectF(imageX, imageY,
+                                      static_cast<float>(state.thumbnailWidth),
+                                      static_cast<float>(state.thumbnailHeight)));
 
     Gdiplus::Pen stageBorder(state.hoverThumb ? theme.accentBorder : theme.borderSubtle, 1.0f);
     graphics.DrawPath(&stageBorder, stagePath.get());
@@ -1048,7 +1053,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
       const float y = GET_Y_LPARAM(lParam) / state->scale;
       const bool onThumb = x >= 16.0f && x <= static_cast<float>(kPreviewWidth - 16) &&
                            y >= static_cast<float>(state->thumbTop) &&
-                           y <= static_cast<float>(state->thumbTop + state->thumbnailHeight + 8);
+                           y <= static_cast<float>(state->thumbTop + state->thumbStageHeight);
       if (onThumb != state->hoverThumb) {
         state->hoverThumb = onThumb;
         InvalidateRect(window, nullptr, FALSE);
@@ -1092,7 +1097,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_LBUTTONDBLCLK: {
       const float y = GET_Y_LPARAM(lParam) / state->scale;
       if (y >= static_cast<float>(state->thumbTop) &&
-          y <= static_cast<float>(state->thumbTop + state->thumbnailHeight + 8)) {
+          y <= static_cast<float>(state->thumbTop + state->thumbStageHeight)) {
         if (state->callbacks.onAnnotate) {
           PreviewAction(*state, PreviewAnnotate);
         } else if (!state->options.savedPath.empty()) {
@@ -1122,7 +1127,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
       }
       if (!state->options.savedPath.empty() &&
-          pt.y >= state->thumbTop && pt.y <= state->thumbTop + state->thumbnailHeight + 8) {
+          pt.y >= state->thumbTop && pt.y <= state->thumbTop + state->thumbStageHeight) {
         ShellExecuteW(window, L"open", state->options.savedPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       }
       return 0;
@@ -1822,7 +1827,25 @@ void ShowCapturePreviewV2(HINSTANCE instance, const Image& image,
     std::error_code ec;
     state->options.fileSizeBytes = fs::file_size(state->options.savedPath, ec);
   }
-  state->thumbnail = MakeThumbnail(image, 312, 156, state->thumbnailWidth, state->thumbnailHeight);
+  POINT cursor{};
+  GetCursorPos(&cursor);
+  HMONITOR hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO monitor{sizeof(monitor)};
+  GetMonitorInfoW(hmon, &monitor);
+  const float dpiScale = static_cast<float>(EffectiveMonitorDpi(hmon)) / 96.0f;
+
+  // Compute exact aspect-preserving logical thumbnail dimensions, while baking crisp DPI bitmap!
+  const double thumbFit = std::min({1.0, 304.0 / image.width, 152.0 / image.height});
+  state->thumbnailWidth = std::max(1, static_cast<int>(std::round(image.width * thumbFit)));
+  state->thumbnailHeight = std::max(1, static_cast<int>(std::round(image.height * thumbFit)));
+  state->thumbStageHeight = std::max(56, state->thumbnailHeight + 10);
+
+  int physThumbW = 0, physThumbH = 0;
+  state->thumbnail = MakeThumbnail(
+      image,
+      std::max(1, static_cast<int>(std::round(state->thumbnailWidth * dpiScale))),
+      std::max(1, static_cast<int>(std::round(state->thumbnailHeight * dpiScale))),
+      physThumbW, physThumbH);
   if (!state->thumbnail) {
     delete state;
     return;
@@ -1843,7 +1866,7 @@ void ShowCapturePreviewV2(HINSTANCE instance, const Image& image,
   }
 
   state->thumbTop = yCursor;
-  yCursor += state->thumbnailHeight + 16;
+  yCursor += state->thumbStageHeight + 8;
 
   const bool hasStudioCallbacks = state->callbacks.onAnnotate || state->callbacks.onBeautify ||
                                   state->callbacks.onPin || state->callbacks.onOcr ||
@@ -1855,13 +1878,8 @@ void ShowCapturePreviewV2(HINSTANCE instance, const Image& image,
   yCursor += 38;
   state->logicalHeight = yCursor + 6;
 
-  POINT cursor{};
-  GetCursorPos(&cursor);
-  HMONITOR hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-  MONITORINFO monitor{sizeof(monitor)};
-  GetMonitorInfoW(hmon, &monitor);
   state->scale = std::min({
-      static_cast<float>(EffectiveMonitorDpi(hmon)) / 96.0f,
+      dpiScale,
       static_cast<float>(RectWidth(monitor.rcWork) - 36) / kPreviewWidth,
       static_cast<float>(RectHeight(monitor.rcWork) - 36) / state->logicalHeight});
 

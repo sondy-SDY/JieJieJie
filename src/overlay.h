@@ -39,6 +39,7 @@ struct OverlayHooks {
   bool showCursor{false};
   bool reducedMotion{false};
   bool defaultEditStage{false};
+  bool startWithLoupe{false};
   RecordFormat defaultRecordFormat{RecordFormat::Gif};
   int defaultRecordFps{15};
 };
@@ -78,7 +79,12 @@ class CaptureOverlay final {
   Image RenderFinalSelection() const;
 
   void UpdateHover(POINT screen, bool force = false);
+  void UpdateScrollHover();
+  void PopulateWindowCache();
   void StepSnapDepth(int delta);
+  void SetAltHeld(bool held);
+  bool IsLoupeActive() const;
+  bool IsAutoSnapActive() const;
   void BuildModeBar();
   void BuildEditDock();
   void BuildPropertyPill();
@@ -86,7 +92,10 @@ class CaptureOverlay final {
 
   RECT ComputeLoupeRect() const;
   RECT ComputeRulerDirtyRect(const PixelEdgeMeasurement& m) const;
+  RECT ComputeDimensionBadgeRect(const RECT& activeClient, const RECT& activeScreen,
+                                 const Theme& theme, std::wstring* outText = nullptr) const;
   RECT ComputeSelectionDirtyRect(const RECT& screenRect) const;
+  void InvalidateActiveTransition(const RECT& nextScreenRect);
   void InvalidateClientRect(const RECT& r, int inflatePx = 6);
   void InvalidateCrosshair(POINT oldPt, POINT newPt);
 
@@ -124,12 +133,23 @@ class CaptureOverlay final {
   HINSTANCE instance_{};
   HWND window_{};
   HBITMAP background_{};
+  HBITMAP dimmedBackground_{};
   HBITMAP backBuffer_{};
   VirtualDesktop desktop_;
   CaptureRequest request_;
   OverlayCallback callback_;
   OverlayHooks hooks_;
-  ComPtr<IUIAutomation> uia_;
+
+  struct CachedWindow {
+    HWND hwnd{};
+    RECT rect{};
+    bool childrenLoaded{false};
+    std::vector<RECT> children;
+  };
+  std::vector<CachedWindow> cachedWindows_;
+  HWND scrollCacheHwnd_{};
+  RECT scrollCacheRect_{};
+  bool scrollProbePending_{false};
 
   Stage stage_{Stage::Aiming};
   POINT dragStart_{};
@@ -138,16 +158,18 @@ class CaptureOverlay final {
   bool hasCursor_{false};
   RECT selection_{};
   RECT hover_{};
+  RECT clickSnapRect_{};
+  RECT lastActiveDirty_{};
   std::vector<RECT> snapChain_;
   int snapDepth_{0};
   POINT lastSnapCursor_{-9999, -9999};
-  ULONGLONG lastHoverScan_{0};
 
   // Freehand lasso points (screen coordinates)
   std::vector<POINT> lassoPoints_;
 
   // Color picker, loupe & smart pixel ruler
-  bool showLoupe_{true};
+  bool altHeld_{false};
+  bool loupeManual_{false};
   bool rulerEnabled_{false};
   ColorFormat colorFormat_{ColorFormat::Hex};
   ColorHistoryRing colorHistory_;

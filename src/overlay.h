@@ -121,6 +121,7 @@ class CaptureOverlay final {
   void ShowInlineStatus(std::wstring message, DWORD durationMs = 1400);
   void StartInternalDelay(int seconds);
   void CommitInlineText(bool keep);
+  void ReleaseMouseCapture();
 
   RECT ToClientRect(const RECT& screen) const;
   POINT ToScreenPoint(POINT client) const;
@@ -218,6 +219,7 @@ class CaptureOverlay final {
   int hotPopoverItem_{-1};
   int hotPopoverSwatch_{-1};
   bool uiPressed_{false};
+  bool releasingCapture_{false};
   bool shiftToggledThisHold_{false};
 
   // Edit Stage & Vector Annotation Dock

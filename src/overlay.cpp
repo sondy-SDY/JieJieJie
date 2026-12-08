@@ -1567,7 +1567,7 @@ void CaptureOverlay::StartInternalDelay(int seconds) {
   KillTimer(window_, kCaretTimerId);
   KillTimer(window_, kScrollProbeTimerId);
   if (activeWindow_ == window_) activeWindow_ = nullptr;
-  if (GetCapture() == window_) ReleaseCapture();
+  ReleaseMouseCapture();
   ShowWindow(window_, SW_HIDE);
 
   HINSTANCE inst = instance_;
@@ -1674,7 +1674,7 @@ void CaptureOverlay::Finish(FinishAction action) {
   KillTimer(window_, kCaretTimerId);
   KillTimer(window_, kScrollProbeTimerId);
   if (activeWindow_ == window_) activeWindow_ = nullptr;
-  if (GetCapture() == window_) ReleaseCapture();
+  ReleaseMouseCapture();
   ShowWindow(window_, SW_HIDE);
 
   OverlayResult result;
@@ -1712,6 +1712,14 @@ void CaptureOverlay::Finish(FinishAction action) {
   const HWND wnd = window_;
   DestroyWindow(wnd);
   if (callback) callback(std::move(result));
+}
+
+void CaptureOverlay::ReleaseMouseCapture() {
+  if (window_ && GetCapture() == window_) {
+    releasingCapture_ = true;
+    ReleaseCapture();
+    releasingCapture_ = false;
+  }
 }
 
 void CaptureOverlay::CommitInlineText(bool keep) {
@@ -2509,7 +2517,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         Finish(pendingAction_);
         return 0;
       }
-      if (!finishing_ && reinterpret_cast<HWND>(lParam) != window_) {
+      if (!finishing_ && !releasingCapture_ && reinterpret_cast<HWND>(lParam) != window_) {
         if (stage_ == Stage::Dragging) {
           stage_ = Stage::Aiming;
           selection_ = {};
@@ -2806,7 +2814,9 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
           PtInRect(&selection_, screen)) {
         const POINT imgPt = ScreenToImagePoint(screen);
         if (annotations_.HitTest(imgPt, 10) == 0) {
-          BeginReleaseAnimation(request_.temporary ? FinishAction::CopyOnly : FinishAction::Commit);
+          const FinishAction act = CurrentAction();
+          BeginReleaseAnimation(act == FinishAction::Commit && request_.temporary
+                                    ? FinishAction::CopyOnly : act);
         }
       }
       return 0;
@@ -3186,7 +3196,7 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_LBUTTONUP: {
-      if (GetCapture() == window_) ReleaseCapture();
+      ReleaseMouseCapture();
       if (stage_ == Stage::Releasing) return 0;
       if (uiPressed_) { uiPressed_ = false; return 0; }
       if (draggingDock_) { draggingDock_ = false; return 0; }
@@ -3354,7 +3364,9 @@ LRESULT CaptureOverlay::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         if (ctrl && wParam == 'S') { BeginReleaseAnimation(FinishAction::SaveAs); return 0; }
         if ((ctrl && wParam == 'C') || wParam == VK_RETURN) {
-          BeginReleaseAnimation(request_.temporary ? FinishAction::CopyOnly : FinishAction::Commit);
+          const FinishAction act = (wParam == VK_RETURN) ? CurrentAction() : FinishAction::Commit;
+          BeginReleaseAnimation(act == FinishAction::Commit && request_.temporary
+                                    ? FinishAction::CopyOnly : act);
           return 0;
         }
         if (wParam == VK_DELETE || wParam == VK_BACK) {

@@ -208,14 +208,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       if (!existing) Sleep(50);
     }
     if (existing) {
-      for (const auto& cmd : commands) {
-        if (cmd.empty()) continue;
+      if (commands.empty()) {
+        constexpr wchar_t kPingCmd[] = L"jjj://ping";
         COPYDATASTRUCT data{
             1,
-            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)),
-            const_cast<wchar_t*>(cmd.c_str())
+            static_cast<DWORD>(sizeof(kPingCmd)),
+            const_cast<wchar_t*>(kPingCmd)
         };
         SendMessageW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data));
+      } else {
+        for (const auto& cmd : commands) {
+          if (cmd.empty()) continue;
+          COPYDATASTRUCT data{
+              1,
+              static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)),
+              const_cast<wchar_t*>(cmd.c_str())
+          };
+          SendMessageW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data));
+        }
       }
     }
     if (mutex) CloseHandle(mutex);

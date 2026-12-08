@@ -1,7 +1,8 @@
 param(
     [ValidateSet("Debug", "Release")][string]$Configuration = "Release",
     [switch]$Install,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$NoLaunch
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,7 +53,9 @@ if ($Install) {
     }
 
     $InstalledExe = Join-Path $Destination "$ProductName.exe"
-    Start-Process $InstalledExe
+    if (-not $NoLaunch) {
+        Start-Process $InstalledExe
+    }
     Write-Host "Installed $ProductName ($Configuration) to $Destination"
 } else {
     Write-Host "Built $ExePath ($Configuration)"

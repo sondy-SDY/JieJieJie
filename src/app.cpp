@@ -1626,6 +1626,15 @@ void App::HandleExternalUrl(std::wstring_view url) {
   const std::wstring subPath = slashPos == std::wstring_view::npos
       ? L"" : UrlDecode(pathPart.substr(slashPos + 1));
 
+  if (action == L"ping") {
+    if (!tray_.hWnd) AddTrayIcon();
+    else UpdateTrayVisuals();
+    const std::wstring key = config_.hotkeyRegion.empty() ? L"PrtSc" : config_.hotkeyRegion;
+    Notify(BrandName(),
+           IsChinese() ? (L"已在系统托盘运行 · 按 " + key + L" 开始截图（右键托盘图标打开菜单）")
+                       : (L"Already running in system tray · Press " + key + L" to capture"));
+    return;
+  }
   if (action == L"settings") {
     OpenSettings();
     return;
